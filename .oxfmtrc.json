@@ -1,0 +1,15 @@
+{
+  "$schema": "./node_modules/oxfmt/configuration_schema.json",
+  "sortImports": true,
+  "ignorePatterns": [
+    "dist/**",
+    "example/dist/**",
+    "coverage/**",
+    "**/_generated/**",
+    "node_modules/**",
+    ".agents/**",
+    "graphify-out/**",
+    "pnpm-lock.yaml",
+    "CHANGELOG.md"
+  ]
+}

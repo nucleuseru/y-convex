@@ -2,10 +2,14 @@
 .idea
 *.local
 *.log
-/.vscode/
+.env
+.env.local
+.env.*.local
 /docs/.vitepress/cache
 dist
 dist-ssr
+example/dist
+coverage
 explorations
 node_modules
 .eslintcache
@@ -13,3 +17,10 @@ node_modules
 # npm pack output
 *.tgz
 *.tsbuildinfo
+
+# graphify generated artifacts (track only graph, report, and manifest)
+graphify-out/*
+!graphify-out/graph.json
+!graphify-out/GRAPH_REPORT.md
+!graphify-out/manifest.json
+.fallow/

@@ -67,6 +67,7 @@ to your application:
 ```ts
 // convex/yconvex.ts
 import { exposeApi } from "y-convex";
+
 import { components } from "./_generated/api";
 
 export const { init, push, pull } = exposeApi(components.yconvex);
@@ -79,8 +80,9 @@ Convex:
 
 ```tsx
 import { useMemo } from "react";
-import * as Y from "yjs";
 import { useYConvexSync } from "y-convex/react";
+import * as Y from "yjs";
+
 import { api } from "../convex/_generated/api";
 
 export default function CollaborativeEditor({ docId }) {

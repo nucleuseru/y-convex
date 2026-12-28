@@ -1,7 +1,9 @@
 import { useEffect, useMemo, useState } from "react";
+import { useYConvexSync } from "y-convex/react";
 import * as Y from "yjs";
-import { useYConvexSync } from "../../src/react";
+
 import { api } from "../convex/_generated/api";
+
 import "./App.css";
 
 const DOC_ID = "test-doc";
@@ -68,9 +70,7 @@ function SharedText({ doc }: { doc: Y.Doc }) {
 
 function SharedMap({ doc }: { doc: Y.Doc }) {
   const yMap = useMemo(() => doc.getMap("settings"), [doc]);
-  const [mapData, setMapData] = useState<Record<string, any>>(() =>
-    yMap.toJSON(),
-  );
+  const [mapData, setMapData] = useState<Record<string, any>>(() => yMap.toJSON());
 
   useEffect(() => {
     const observer = () => setMapData(yMap.toJSON());
@@ -104,16 +104,14 @@ function SharedMap({ doc }: { doc: Y.Doc }) {
             </button>
           </li>
         ))}
-        {Object.keys(mapData).length === 0 && (
-          <li className="empty">No fields set</li>
-        )}
+        {Object.keys(mapData).length === 0 && <li className="empty">No fields set</li>}
       </ul>
     </section>
   );
 }
 
 function SharedCounter({ doc }: { doc: Y.Doc }) {
-  const yMap = useMemo(() => doc.getMap("counter"), [doc]);
+  const yMap = useMemo(() => doc.getMap<number>("counter"), [doc]);
   const [count, setCount] = useState(() => yMap.get("value") ?? 0);
 
   useEffect(() => {
@@ -187,12 +185,6 @@ function SharedArray({ doc }: { doc: Y.Doc }) {
 }
 
 function DocStatus({ doc }: { doc: Y.Doc }) {
-  const [clientCount, setClientCount] = useState(1);
-
-  useEffect(() => {
-    // Awareness logic could go here
-  }, [doc]);
-
   return (
     <footer>
       <div className="status-item">

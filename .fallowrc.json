@@ -1,0 +1,31 @@
+{
+  // This file is JSONC: fallow reads these comments; generic JSON tools may not.
+  "entry": [
+    "src/client/index.ts",
+    "src/react/index.ts",
+    "src/component/convex.config.ts",
+    "src/component/schema.ts",
+    "src/component/lib.ts",
+    "src/test.ts",
+    "example/src/main.tsx",
+    "example/convex/*.ts",
+    "example/vite.config.ts",
+    "vitest.config.ts"
+  ],
+  "ignorePatterns": [
+    "dist/**",
+    "example/dist/**",
+    "coverage/**",
+    "**/_generated/**",
+    ".agents/**",
+    "graphify-out/**"
+  ],
+  // Used only by the example Vite app (not shipped in the npm package)
+  "ignoreDependencies": ["react-dom"],
+  // Globally installed CLIs invoked via package.json scripts
+  "ignoreBinaries": ["fallow"],
+  "duplication": {
+    "minOccurrences": 2
+  },
+  "rules": {}
+}

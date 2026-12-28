@@ -1,0 +1,26 @@
+{
+  "skills": {
+    "convex": {
+      "commit": "d06f2e4ec07e4db6369b23977b979fcbc16eba62",
+      "computedHash": "7dba821a676a4347e944b56cba48038b26d08cbf443260b42c1356bac34a65e0",
+      "skillPath": "skills/convex/SKILL.md",
+      "source": "convex/agent-skills",
+      "sourceType": "github"
+    },
+    "convex-create-component": {
+      "commit": "d06f2e4ec07e4db6369b23977b979fcbc16eba62",
+      "computedHash": "bc9749298386bfac9ff9ee8d23e5537dcd3bcad1fb6c48bf9587d7afdf034caa",
+      "skillPath": "skills/convex-create-component/SKILL.md",
+      "source": "convex/agent-skills",
+      "sourceType": "github"
+    },
+    "convex-test": {
+      "commit": "d06f2e4ec07e4db6369b23977b979fcbc16eba62",
+      "computedHash": "5b627fefb022a06c8c5765c11556eff85fa00428d1b5b286fab77a512bc03136",
+      "skillPath": "skills/convex-test/SKILL.md",
+      "source": "convex/agent-skills",
+      "sourceType": "github"
+    }
+  },
+  "version": 2
+}

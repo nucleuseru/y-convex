@@ -1,24 +1,62 @@
 {
   "name": "y-convex",
   "version": "1.0.1",
-  "license": "ISC",
-  "type": "module",
-  "author": "nucleus48 <nucleuserumagborie@gmail.com>",
-  "homepage": "https://github.com/nucleus48/y-convex#readme",
   "description": "Real-time, serverless Yjs synchronization for Convex. Persist and sync collaborative documents without managing WebSocket servers.",
-  "repository": {
-    "type": "git",
-    "url": "git+https://github.com/nucleus48/y-convex.git"
-  },
+  "keywords": [
+    "convex",
+    "y-convex",
+    "yjs"
+  ],
+  "homepage": "https://github.com/nucleus48/y-convex#readme",
   "bugs": {
     "url": "https://github.com/nucleus48/y-convex/issues",
     "email": "nucleuserumagborie@gmail.com"
   },
-  "keywords": [
-    "yjs",
-    "convex",
-    "y-convex"
+  "license": "ISC",
+  "author": "nucleus48 <nucleuserumagborie@gmail.com>",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/nucleus48/y-convex.git"
+  },
+  "files": [
+    "dist",
+    "src"
   ],
+  "type": "module",
+  "module": "./dist/client/index.js",
+  "types": "./dist/client/index.d.ts",
+  "exports": {
+    "./package.json": "./package.json",
+    ".": {
+      "@convex-dev/component-source": "./src/client/index.ts",
+      "types": "./dist/client/index.d.ts",
+      "default": "./dist/client/index.js"
+    },
+    "./react": {
+      "@convex-dev/component-source": "./src/react/index.ts",
+      "types": "./dist/react/index.d.ts",
+      "default": "./dist/react/index.js"
+    },
+    "./_generated/component.js": {
+      "@convex-dev/component-source": "./src/component/_generated/component.ts",
+      "types": "./dist/component/_generated/component.d.ts"
+    },
+    "./_generated/component": {
+      "@convex-dev/component-source": "./src/component/_generated/component.ts",
+      "types": "./dist/component/_generated/component.d.ts"
+    },
+    "./convex.config.js": {
+      "@convex-dev/component-source": "./src/component/convex.config.ts",
+      "types": "./dist/component/convex.config.d.ts",
+      "default": "./dist/component/convex.config.js"
+    },
+    "./convex.config": {
+      "@convex-dev/component-source": "./src/component/convex.config.ts",
+      "types": "./dist/component/convex.config.d.ts",
+      "default": "./dist/component/convex.config.js"
+    },
+    "./test": "./src/test.ts"
+  },
   "scripts": {
     "dev": "run-p -r 'dev:*'",
     "dev:backend": "convex dev --typecheck-components",
@@ -29,41 +67,40 @@
     "build:codegen": "pnpm convex codegen --component-dir ./src/component && pnpm build",
     "build:clean": "rm -rf dist *.tsbuildinfo && pnpm build:codegen",
     "typecheck": "tsc --noEmit && tsc -p example && tsc -p example/convex",
-    "lint": "eslint .",
-    "all": "run-p -r 'dev:*' 'test:watch'",
+    "lint": "oxlint --type-aware",
+    "format": "oxfmt --write",
+    "format:check": "oxfmt --check",
     "test": "vitest run --typecheck",
     "test:watch": "vitest --typecheck --clearScreen false",
     "test:debug": "vitest --inspect-brk --no-file-parallelism",
-    "test:coverage": "vitest run --coverage --coverage.reporter=text"
+    "test:coverage": "vitest run --coverage --coverage.reporter=text",
+    "verify": "pnpm format:check && pnpm lint && pnpm typecheck && pnpm test",
+    "all": "run-p -r 'dev:*' 'test:watch'",
+    "fallow": "fallow",
+    "fallow:audit": "fallow audit --base main",
+    "hooks:install": "git config core.hooksPath .githooks",
+    "prepare": "git rev-parse --git-dir >/dev/null 2>&1 && git config core.hooksPath .githooks || true"
   },
-  "files": [
-    "dist",
-    "src"
-  ],
-  "exports": {
-    "./package.json": "./package.json",
-    ".": {
-      "types": "./dist/client/index.d.ts",
-      "default": "./dist/client/index.js"
-    },
-    "./react": {
-      "types": "./dist/react/index.d.ts",
-      "default": "./dist/react/index.js"
-    },
-    "./_generated/component.js": {
-      "types": "./dist/component/_generated/component.d.ts"
-    },
-    "./_generated/component": {
-      "types": "./dist/component/_generated/component.d.ts"
-    },
-    "./convex.config.js": {
-      "types": "./dist/component/convex.config.d.ts",
-      "default": "./dist/component/convex.config.js"
-    },
-    "./convex.config": {
-      "types": "./dist/component/convex.config.d.ts",
-      "default": "./dist/component/convex.config.js"
-    }
+  "devDependencies": {
+    "@edge-runtime/vm": "^5.0.0",
+    "@types/node": "^24.12.0",
+    "@types/react": "^19.2.14",
+    "@types/react-dom": "^19.2.3",
+    "@vitejs/plugin-react": "^5.1.4",
+    "chokidar-cli": "^3.0.0",
+    "convex": "^1.32.0",
+    "convex-test": "^0.0.41",
+    "npm-run-all2": "^8.0.4",
+    "oxfmt": "^0.79.0",
+    "oxlint": "^1.94.0",
+    "oxlint-tsgolint": "^7.0.2008",
+    "path-exists-cli": "^2.0.0",
+    "react": "^19.2.4",
+    "react-dom": "^19.2.4",
+    "typescript": "^5.9.3",
+    "vite": "^7.3.1",
+    "vitest": "^4.0.18",
+    "yjs": "^13.6.29"
   },
   "peerDependencies": {
     "convex": "^1.31.7",
@@ -74,43 +111,6 @@
     "yjs": {
       "optional": true
     }
-  },
-  "devDependencies": {
-    "@convex-dev/eslint-plugin": "1.1.1",
-    "@edge-runtime/vm": "5.0.0",
-    "@eslint/eslintrc": "3.3.5",
-    "@eslint/js": "9.39.4",
-    "@types/node": "24.12.0",
-    "@types/react": "19.2.14",
-    "@types/react-dom": "19.2.3",
-    "@vitejs/plugin-react": "5.1.4",
-    "chokidar-cli": "3.0.0",
-    "convex": "1.32.0",
-    "convex-test": "0.0.41",
-    "eslint": "9.39.4",
-    "eslint-plugin-react": "7.37.5",
-    "eslint-plugin-react-hooks": "7.0.1",
-    "eslint-plugin-react-refresh": "0.5.2",
-    "globals": "17.4.0",
-    "npm-run-all2": "8.0.4",
-    "path-exists-cli": "2.0.0",
-    "pkg-pr-new": "0.0.63",
-    "prettier": "3.8.1",
-    "react": "19.2.4",
-    "react-dom": "19.2.4",
-    "typescript": "5.9.3",
-    "typescript-eslint": "8.56.1",
-    "vite": "7.3.1",
-    "vitest": "4.0.18",
-    "yjs": "^13.6.29"
-  },
-  "types": "./dist/client/index.d.ts",
-  "module": "./dist/client/index.js",
-  "pnpm": {
-    "onlyBuiltDependencies": [
-      "esbuild",
-      "@tailwindcss/oxide"
-    ]
   },
   "release": {
     "branches": [
@@ -133,5 +133,9 @@
         }
       ]
     ]
-  }
+  },
+  "engines": {
+    "node": ">=24"
+  },
+  "packageManager": "pnpm@12.30.1"
 }

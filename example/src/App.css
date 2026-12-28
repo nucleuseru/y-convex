@@ -17,7 +17,7 @@ body {
   padding: 0;
   background: radial-gradient(circle at 50% 10%, #1e293b, var(--dark-bg));
   color: var(--text-main);
-  font-family: 'Inter', sans-serif;
+  font-family: "Inter", sans-serif;
   min-height: 100vh;
 }
 
@@ -34,7 +34,7 @@ header {
 }
 
 header h1 {
-  font-family: 'Outfit', sans-serif;
+  font-family: "Outfit", sans-serif;
   font-size: 3.5rem;
   font-weight: 800;
   margin: 0;
@@ -68,7 +68,9 @@ header p {
 
 .card {
   padding: 1.5rem;
-  transition: transform 0.3s cubic-bezier(0.34, 1.56, 0.64, 1), box-shadow 0.3s ease;
+  transition:
+    transform 0.3s cubic-bezier(0.34, 1.56, 0.64, 1),
+    box-shadow 0.3s ease;
   position: relative;
   overflow: hidden;
 }
@@ -80,7 +82,7 @@ header p {
 }
 
 .card h2 {
-  font-family: 'Outfit', sans-serif;
+  font-family: "Outfit", sans-serif;
   font-size: 1.5rem;
   margin-top: 0;
   margin-bottom: 1.5rem;
@@ -106,7 +108,7 @@ header p {
   border-radius: 12px;
   color: var(--text-main);
   padding: 1rem;
-  font-family: 'Inter', sans-serif;
+  font-family: "Inter", sans-serif;
   font-size: 1rem;
   resize: vertical;
   box-sizing: border-box;
@@ -154,7 +156,7 @@ header p {
   font-weight: 600;
   cursor: pointer;
   transition: all 0.2s cubic-bezier(0.34, 1.56, 0.64, 1);
-  font-family: 'Inter', sans-serif;
+  font-family: "Inter", sans-serif;
 }
 
 .btn-primary:hover {
@@ -271,7 +273,7 @@ header p {
 }
 
 .count {
-  font-family: 'Outfit', sans-serif;
+  font-family: "Outfit", sans-serif;
   font-size: 4rem;
   font-weight: 800;
   min-width: 100px;
@@ -306,16 +308,32 @@ footer {
 }
 
 @keyframes fadeInDown {
-  from { opacity: 0; transform: translateY(-20px); }
-  to { opacity: 1; transform: translateY(0); }
+  from {
+    opacity: 0;
+    transform: translateY(-20px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
 }
 
 @keyframes slideIn {
-  from { opacity: 0; transform: translateX(-10px); }
-  to { opacity: 1; transform: translateX(0); }
+  from {
+    opacity: 0;
+    transform: translateX(-10px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
 }
 
 @media (max-width: 768px) {
-  header h1 { font-size: 2.5rem; }
-  .grid { grid-template-columns: 1fr; }
+  header h1 {
+    font-size: 2.5rem;
+  }
+  .grid {
+    grid-template-columns: 1fr;
+  }
 }

@@ -1,0 +1,35 @@
+{
+  "$schema": "./node_modules/oxlint/configuration_schema.json",
+  "plugins": ["typescript", "unicorn", "oxc"],
+  "categories": {
+    "correctness": "error",
+    "suspicious": "warn"
+  },
+  "ignorePatterns": [
+    "dist/**",
+    "example/dist/**",
+    "coverage/**",
+    "**/_generated/**",
+    "node_modules/**",
+    ".agents/**",
+    "graphify-out/**"
+  ],
+  "overrides": [
+    {
+      "files": ["src/react/**/*.{ts,tsx}", "example/src/**/*.{ts,tsx}"],
+      "plugins": ["typescript", "unicorn", "oxc", "react"],
+      "rules": {
+        "react/react-in-jsx-scope": "off"
+      }
+    }
+  ],
+  "rules": {
+    "no-underscore-dangle": ["warn", { "allow": ["_id", "_creationTime", "_storage"] }],
+    "unicorn/no-array-sort": "off",
+    "typescript/no-floating-promises": "error",
+    "typescript/no-base-to-string": ["error", { "ignoredTypeNames": ["YText"] }]
+  },
+  "env": {
+    "builtin": true
+  }
+}

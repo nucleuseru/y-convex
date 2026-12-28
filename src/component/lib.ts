@@ -1,5 +1,6 @@
 import { v } from "convex/values";
 import * as Y from "yjs";
+
 import { internal } from "./_generated/api";
 import {
   action,
@@ -12,6 +13,12 @@ import {
 } from "./_generated/server";
 
 const UPDATES_TRIM_THRESHOLD = 100;
+
+function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
+  const copy = new Uint8Array(bytes.byteLength);
+  copy.set(bytes);
+  return copy.buffer;
+}
 
 export const init = action({
   args: {
@@ -35,8 +42,8 @@ export const init = action({
     const serverStateVector = Y.encodeStateVectorFromUpdate(mergedUpdate);
 
     return {
-      update: update.buffer as ArrayBuffer,
-      serverStateVector: serverStateVector.buffer as ArrayBuffer,
+      update: toArrayBuffer(update),
+      serverStateVector: toArrayBuffer(serverStateVector),
     };
   },
 });
@@ -69,7 +76,7 @@ export const pull = query({
 
     const update = Y.mergeUpdates(updates.map((u) => new Uint8Array(u.update)));
 
-    return update.buffer as ArrayBuffer;
+    return toArrayBuffer(update);
   },
 });
 
@@ -154,7 +161,7 @@ export const snapshotUpdates = internalAction({
   handler: async (ctx, args) => {
     const { mergedUpdate, updates } = await getDocData(ctx, args.docId);
 
-    const file = new Blob([mergedUpdate.buffer as ArrayBuffer]);
+    const file = new Blob([toArrayBuffer(mergedUpdate)]);
     const fileId = await ctx.storage.store(file);
 
     try {

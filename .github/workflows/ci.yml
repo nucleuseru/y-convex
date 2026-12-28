@@ -1,0 +1,43 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build
+        run: pnpm build
+
+      - name: Verify
+        run: pnpm verify
+
+      - name: Fallow PR audit
+        if: github.event_name == 'pull_request' && hashFiles('.fallowrc.json') != ''
+        run: |
+          if command -v fallow >/dev/null 2>&1; then
+            fallow audit --base origin/${{ github.base_ref }}
+          else
+            echo "::notice::fallow CLI not installed on runner; skipping PR audit"
+          fi

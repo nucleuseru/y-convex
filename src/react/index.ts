@@ -1,12 +1,19 @@
 import { useConvex, useQuery } from "convex/react";
 import { useEffect, useEffectEvent, useRef, useState } from "react";
 import * as Y from "yjs";
+
 import { api } from "../component/_generated/api";
 
 export interface YConvexSyncApi {
   init: typeof api.lib.init;
   push: typeof api.lib.push;
   pull: typeof api.lib.pull;
+}
+
+function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
+  const copy = new Uint8Array(bytes.byteLength);
+  copy.set(bytes);
+  return copy.buffer;
 }
 
 export function useYConvexSync(api: YConvexSyncApi, docId: string, doc: Y.Doc) {
@@ -21,26 +28,23 @@ export function useYConvexSync(api: YConvexSyncApi, docId: string, doc: Y.Doc) {
     const sync = async () => {
       const stateVector = Y.encodeStateVector(doc);
 
-      const { serverStateVector, update } = await convex.action(api.init, {
-        stateVector: stateVector.buffer as ArrayBuffer,
+      const { serverStateVector, update: initialUpdate } = await convex.action(api.init, {
+        stateVector: toArrayBuffer(stateVector),
         docId,
       });
 
       if (!isMounted) return;
 
-      Y.applyUpdate(doc, new Uint8Array(update), "server");
+      Y.applyUpdate(doc, new Uint8Array(initialUpdate), "server");
 
-      const serverUpdate = Y.encodeStateAsUpdate(
-        doc,
-        new Uint8Array(serverStateVector),
-      );
+      const serverUpdate = Y.encodeStateAsUpdate(doc, new Uint8Array(serverStateVector));
 
       const decoded = Y.decodeUpdate(new Uint8Array(serverUpdate));
 
       if (decoded.structs.length) {
         await convex.mutation(api.push, {
-          update: serverUpdate.buffer as ArrayBuffer,
-          docId: docId,
+          update: toArrayBuffer(serverUpdate),
+          docId,
         });
       }
 
@@ -57,32 +61,21 @@ export function useYConvexSync(api: YConvexSyncApi, docId: string, doc: Y.Doc) {
   const push = useEffectEvent((synced: boolean) => {
     let isMounted = true;
 
-    doc.on("update", async (update, origin) => {
+    doc.on("update", async (localUpdate, origin) => {
       if (origin === "server" || !isMounted) return;
 
       if (!synced) {
-        pendingUpdates.current.push(update);
+        pendingUpdates.current.push(localUpdate);
         return;
       }
 
-      if (pendingUpdates.current.length) {
-        const mergedUpdate = Y.mergeUpdates([
-          ...pendingUpdates.current,
-          update,
-        ]);
-
-        pendingUpdates.current = [];
-
-        await convex.mutation(api.push, {
-          update: mergedUpdate.buffer as ArrayBuffer,
-          docId,
-        });
-
-        return;
-      }
+      const payload = pendingUpdates.current.length
+        ? Y.mergeUpdates([...pendingUpdates.current, localUpdate])
+        : localUpdate;
+      pendingUpdates.current = [];
 
       await convex.mutation(api.push, {
-        update: update.buffer as ArrayBuffer,
+        update: toArrayBuffer(payload),
         docId,
       });
     });
