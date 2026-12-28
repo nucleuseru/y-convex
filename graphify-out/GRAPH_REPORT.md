@@ -11,7 +11,7 @@
 - Token cost: 0 input · 0 output
 
 ## Graph Freshness
-- Built from commit: `9e2bafb1`
+- Built from commit: `3d491ba2`
 - Run `git rev-parse HEAD` and compare to check if the graph is stale.
 - Run `graphify update .` after code changes (no API cost).
 
@@ -80,16 +80,16 @@
 10. `react` - 11 edges
 
 ## Surprising Connections (you probably didn't know these)
-- `Project Meta` --references--> `useYConvexAwareness()`  [INFERRED]
-  .agents/rules/meta.md → src/react/index.ts
+- `Project Meta` --references--> `exposeApi()`  [INFERRED]
+  .agents/rules/meta.md → src/client/index.ts
 - `Project Meta` --references--> `YConvex`  [INFERRED]
   .agents/rules/meta.md → src/client/index.ts
+- `Project Meta` --references--> `useYConvexAwareness()`  [INFERRED]
+  .agents/rules/meta.md → src/react/index.ts
 - `Package Exports` --references--> `ComponentApi`  [INFERRED]
   .agents/skills/convex-create-component/references/packaged-components.md → src/component/_generated/component.ts
 - `Critical Rules` --references--> `ComponentApi`  [INFERRED]
   .agents/skills/convex-create-component/SKILL.md → src/component/_generated/component.ts
-- `Project Meta` --references--> `exposeApi()`  [INFERRED]
-  .agents/rules/meta.md → src/client/index.ts
 
 ## Import Cycles
 - None detected.
