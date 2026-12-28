@@ -9,9 +9,10 @@ This project is a packaged Convex component (`y-convex`) with an example app. Al
 - **Package Manager**: pnpm
 - **Runtime Environment**: Node.js (`>=24`, `.node-version`)
 - **Project Layout**:
-  - `src/component/` — Convex component (`convex.config.ts`, `schema.ts`, `lib.ts`, `_generated/`)
-  - `src/client/` — App-facing backend helper (`exposeApi`, package root export `.`)
-  - `src/react/` — React hook (`useYConvexSync`, export `./react`)
+  - `src/component/` — Convex component (`convex.config.ts`, `schema.ts`, `lib.ts`, `awareness.ts`, `versions.ts`, `utils.ts`, `_generated/`)
+  - `src/client/` — App-facing backend helpers (`exposeApi`, `YConvex`, package root export `.`)
+  - `src/provider/` — Framework-agnostic `ConvexProvider` (`ObservableV2`, export `./provider`)
+  - `src/react/` — React hooks (`useYConvexProvider`, `useYConvexAwareness`, export `./react`)
   - `src/test.ts` — `convex-test` registration helper (export `./test`)
   - `example/` — Vite + React + Convex example app exercising the packaged component
 - **Tooling**: `oxfmt`, `oxlint` (`--type-aware` via `oxlint-tsgolint`), TypeScript (`tsc`), Vitest + `convex-test`, `fallow`, `graphify`

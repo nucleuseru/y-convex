@@ -1,199 +1,346 @@
-import { useEffect, useMemo, useState } from "react";
-import { useYConvexSync } from "y-convex/react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useYConvexAwareness, useYConvexProvider, type ConnectionStatus } from "y-convex/react";
 import * as Y from "yjs";
 
 import { api } from "../convex/_generated/api";
+import { EventLogPanel } from "./components/EventLogPanel";
+import { ServerToolsPanel } from "./components/ServerToolsPanel";
+import { SharedCollectionsPanel } from "./components/SharedCollectionsPanel";
+import { SharedTextPanel } from "./components/SharedTextPanel";
+import { SubdocsPanel } from "./components/SubdocsPanel";
+import { VersionsPanel } from "./components/VersionsPanel";
+import type { CursorRange, ProviderLogEntry, UserPresence } from "./types";
 
 import "./App.css";
 
-const DOC_ID = "test-doc";
+const PRESET_DOCS = ["test-doc", "playground", "notes-room"];
+const COLORS = ["#6366f1", "#ec4899", "#10b981", "#f59e0b", "#06b6d4", "#a855f7"];
 
 export default function App() {
-  const doc = useMemo(() => new Y.Doc(), []);
+  const [docId, setDocId] = useState("test-doc");
+  const [customDocInput, setCustomDocInput] = useState("");
+  const [docNonce, setDocNonce] = useState(0);
 
-  useYConvexSync(api.yconvex, DOC_ID, doc);
+  const [enabled, setEnabled] = useState(true);
+  const [readOnly, setReadOnly] = useState(false);
+  const [awarenessEnabled, setAwarenessEnabled] = useState(true);
+  const [disableBc, setDisableBc] = useState(false);
+  const [subdocsEnabled, setSubdocsEnabled] = useState(true);
+
+  const doc = useMemo(() => new Y.Doc({ guid: `${docId}-${docNonce}` }), [docId, docNonce]);
+
+  const [userName, setUserName] = useState(() => `User-${Math.floor(1000 + Math.random() * 9000)}`);
+  const [userColor, setUserColor] = useState(
+    () => COLORS[Math.floor(Math.random() * COLORS.length)],
+  );
+  const [userStatus, setUserStatus] = useState<UserPresence["status"]>("online");
+  const [logs, setLogs] = useState<ProviderLogEntry[]>([]);
+  const logIdRef = useRef(0);
+
+  const pushLog = useCallback(
+    (event: string, detail: string, kind: ProviderLogEntry["kind"] = "info") => {
+      const next: ProviderLogEntry = {
+        id: ++logIdRef.current,
+        time: new Date().toLocaleTimeString(),
+        event,
+        detail,
+        kind,
+      };
+      setLogs((prev) => [next, ...prev].slice(0, 80));
+    },
+    [],
+  );
+
+  const { provider, awareness, isSynced, status, error, reconnect, flush } = useYConvexProvider(
+    api.yconvex,
+    docId,
+    doc,
+    {
+      enabled,
+      readOnly,
+      awareness: awarenessEnabled,
+      disableBc,
+      subdocs: subdocsEnabled,
+    },
+  );
+
+  const { peers, localState, setLocalState, setLocalStateField } =
+    useYConvexAwareness<UserPresence>(awareness);
+
+  // Sync local awareness identity fields
+  useEffect(() => {
+    if (!awareness) return;
+    setLocalState({
+      name: userName,
+      color: userColor,
+      status: userStatus,
+      cursor: null,
+    });
+  }, [awareness, userName, userColor, userStatus, setLocalState]);
+
+  // Subscribe to all ObservableV2 events from ConvexProvider
+  useEffect(() => {
+    if (!provider) return undefined;
+
+    const onStatus = (e: { status: ConnectionStatus }) => {
+      pushLog("status", `status → ${e.status}`, e.status === "connected" ? "success" : "info");
+    };
+    const onSync = (synced: boolean) => {
+      pushLog("sync", `synced = ${String(synced)}`, synced ? "success" : "info");
+    };
+    const onError = (err: Error) => {
+      pushLog("connection-error", err.message, "error");
+    };
+    const onAwareness = (states: Map<number, Record<string, unknown>>) => {
+      pushLog("awareness", `${states.size} active client state(s)`);
+    };
+    const onSubdoc = (e: { guid: string }) => {
+      pushLog("subdoc-provider", `attached child provider for "${e.guid}"`, "success");
+    };
+
+    provider.on("status", onStatus);
+    provider.on("sync", onSync);
+    provider.on("connection-error", onError);
+    provider.on("awareness", onAwareness);
+    provider.on("subdoc-provider", onSubdoc);
+
+    return () => {
+      provider.off("status", onStatus);
+      provider.off("sync", onSync);
+      provider.off("connection-error", onError);
+      provider.off("awareness", onAwareness);
+      provider.off("subdoc-provider", onSubdoc);
+    };
+  }, [provider, pushLog]);
+
+  const handleCursorChange = useCallback(
+    (cursor: CursorRange | null) => {
+      setLocalStateField("cursor", cursor);
+    },
+    [setLocalStateField],
+  );
+
+  const handleSwitchDoc = useCallback((nextId: string) => {
+    const trimmed = nextId.trim();
+    if (!trimmed) return;
+    setDocId(trimmed);
+    setCustomDocInput("");
+  }, []);
+
+  const handleDocDeleted = useCallback(() => {
+    setDocNonce((n) => n + 1);
+  }, []);
+
+  const dotClass =
+    status === "connected" && isSynced
+      ? "dot online"
+      : status === "connecting"
+        ? "dot connecting"
+        : "dot offline";
 
   return (
     <div className="container">
-      <header>
-        <h1>Y-Convex Tester</h1>
-        <p>Real-time synchronization with Convex and Yjs</p>
+      <header className="hero">
+        <div className="hero-top">
+          <div>
+            <h1>y-convex v2 Testbench</h1>
+            <p>
+              Interactive React browser suite exercising every Yjs + Convex v2 feature. Open a
+              second tab to test real-time multi-peer sync, cursors, BroadcastChannel, and
+              UndoManager.
+            </p>
+          </div>
+          <div className="status-badge">
+            <span className={dotClass} />
+            <strong>{isSynced ? "Synced" : status}</strong>
+            <span className="muted">· {peers.length + 1} online</span>
+          </div>
+        </div>
+
+        <div className="control-bar glass">
+          <div className="control-group">
+            <span className="control-label">Document:</span>
+            {PRESET_DOCS.map((preset) => (
+              <button
+                key={preset}
+                onClick={() => handleSwitchDoc(preset)}
+                className={docId === preset ? "btn-primary btn-xs" : "btn-secondary btn-xs"}
+              >
+                {preset}
+              </button>
+            ))}
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                handleSwitchDoc(customDocInput);
+              }}
+              className="inline-form compact-form"
+            >
+              <input
+                value={customDocInput}
+                onChange={(e) => setCustomDocInput(e.target.value)}
+                placeholder="Custom docId..."
+                className="text-input input-sm"
+              />
+              <button
+                type="submit"
+                disabled={!customDocInput.trim()}
+                className="btn-secondary btn-xs"
+              >
+                Open
+              </button>
+            </form>
+          </div>
+
+          <div className="control-group">
+            <label className="toggle">
+              <input
+                type="checkbox"
+                checked={enabled}
+                onChange={(e) => setEnabled(e.target.checked)}
+              />
+              Online (enabled)
+            </label>
+            <label className="toggle">
+              <input
+                type="checkbox"
+                checked={readOnly}
+                onChange={(e) => setReadOnly(e.target.checked)}
+              />
+              Client readOnly
+            </label>
+            <label className="toggle">
+              <input
+                type="checkbox"
+                checked={awarenessEnabled}
+                onChange={(e) => setAwarenessEnabled(e.target.checked)}
+              />
+              Awareness
+            </label>
+            <label className="toggle">
+              <input
+                type="checkbox"
+                checked={!disableBc}
+                onChange={(e) => setDisableBc(!e.target.checked)}
+              />
+              BroadcastChannel
+            </label>
+            <label className="toggle">
+              <input
+                type="checkbox"
+                checked={subdocsEnabled}
+                onChange={(e) => setSubdocsEnabled(e.target.checked)}
+              />
+              Subdocs
+            </label>
+            <button onClick={() => void flush()} className="btn-secondary btn-xs">
+              Flush
+            </button>
+            <button onClick={() => void reconnect()} className="btn-secondary btn-xs">
+              Resync
+            </button>
+          </div>
+
+          <div className="control-group presence-controls">
+            <span className="control-label">Your Presence:</span>
+            <input
+              value={userName}
+              onChange={(e) => setUserName(e.target.value)}
+              className="text-input input-sm"
+              aria-label="Your display name"
+            />
+            <select
+              value={userStatus}
+              onChange={(e) => {
+                const val = e.target.value;
+                if (val === "online" || val === "editing" || val === "reviewing") {
+                  setUserStatus(val);
+                }
+              }}
+              className="select-input input-sm"
+              aria-label="Your status"
+            >
+              <option value="online">online</option>
+              <option value="editing">editing</option>
+              <option value="reviewing">reviewing</option>
+            </select>
+            <div className="swatch-row">
+              {COLORS.map((color) => (
+                <button
+                  key={color}
+                  type="button"
+                  onClick={() => setUserColor(color)}
+                  className={`swatch ${userColor === color ? "swatch-active" : ""}`}
+                  style={{ background: color }}
+                  aria-label={`Color ${color}`}
+                />
+              ))}
+            </div>
+            <div className="pill-row">
+              {localState && (
+                <span className="presence-pill" style={{ borderColor: localState.color }}>
+                  <span className="dot" style={{ background: localState.color }} />
+                  {localState.name} ({localState.status}) · you
+                </span>
+              )}
+              {peers.map(({ clientId, state }) => (
+                <span
+                  key={clientId}
+                  className="presence-pill"
+                  style={{ borderColor: state.color ?? "#94a3b8" }}
+                >
+                  <span className="dot" style={{ background: state.color ?? "#94a3b8" }} />
+                  {state.name ?? `Peer ${clientId}`} ({state.status ?? "online"})
+                </span>
+              ))}
+            </div>
+          </div>
+        </div>
+
+        {error && <p className="error-banner">Connection error: {error.message}</p>}
       </header>
 
       <main className="grid">
-        <SharedText doc={doc} />
-        <SharedMap doc={doc} />
-        <SharedArray doc={doc} />
-        <SharedCounter doc={doc} />
+        <SharedTextPanel
+          doc={doc}
+          readOnly={readOnly}
+          peers={peers}
+          onCursorChange={handleCursorChange}
+        />
+
+        <SharedCollectionsPanel doc={doc} readOnly={readOnly} />
+
+        <SubdocsPanel doc={doc} provider={provider} readOnly={readOnly} />
+
+        <EventLogPanel logs={logs} onClear={() => setLogs([])} />
+
+        <VersionsPanel
+          docId={docId}
+          doc={doc}
+          readOnly={readOnly}
+          userName={userName}
+          onAfterServerReplace={reconnect}
+        />
+
+        <ServerToolsPanel
+          docId={docId}
+          onSwitchDoc={handleSwitchDoc}
+          onDocDeleted={handleDocDeleted}
+        />
       </main>
 
-      <DocStatus doc={doc} />
+      <footer>
+        <div className="status-item">
+          <span className={dotClass} />
+          docId: <code>{docId}</code>
+        </div>
+        <div className="status-item">
+          <strong>clientID:</strong> <code>{doc.clientID}</code>
+        </div>
+        <div className="status-item">
+          <strong>GUID:</strong> <code>{doc.guid.substring(0, 12)}</code>
+        </div>
+      </footer>
     </div>
-  );
-}
-
-function SharedText({ doc }: { doc: Y.Doc }) {
-  const yText = useMemo(() => doc.getText("content"), [doc]);
-  const [text, setText] = useState(() => yText.toString());
-
-  useEffect(() => {
-    const observer = () => setText(yText.toString());
-    yText.observe(observer);
-    return () => yText.unobserve(observer);
-  }, [yText]);
-
-  const handleChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
-    const newVal = e.target.value;
-    // Simple diffing algorithm for the demonstration
-    doc.transact(() => {
-      yText.delete(0, yText.length);
-      yText.insert(0, newVal);
-    });
-  };
-
-  return (
-    <section className="card glass">
-      <h2>Shared Text</h2>
-      <textarea
-        value={text}
-        onChange={handleChange}
-        placeholder="Type something here..."
-        className="styled-textarea"
-      />
-      <div className="preview">
-        <strong>Live Preview:</strong>
-        <p>{text || "No content yet"}</p>
-      </div>
-    </section>
-  );
-}
-
-function SharedMap({ doc }: { doc: Y.Doc }) {
-  const yMap = useMemo(() => doc.getMap("settings"), [doc]);
-  const [mapData, setMapData] = useState<Record<string, any>>(() => yMap.toJSON());
-
-  useEffect(() => {
-    const observer = () => setMapData(yMap.toJSON());
-    yMap.observe(observer);
-    return () => yMap.unobserve(observer);
-  }, [yMap]);
-
-  const addField = () => {
-    const key = prompt("Enter key:");
-    const value = prompt("Enter value:");
-    if (key && value) {
-      yMap.set(key, value);
-    }
-  };
-
-  return (
-    <section className="card glass">
-      <h2>Shared Map</h2>
-      <div className="map-controls">
-        <button onClick={addField} className="btn-primary">
-          Add Field
-        </button>
-      </div>
-      <ul className="map-list">
-        {Object.entries(mapData).map(([key, val]) => (
-          <li key={key}>
-            <span className="key">{key}:</span>
-            <span className="val">{JSON.stringify(val)}</span>
-            <button onClick={() => yMap.delete(key)} className="btn-icon">
-              ×
-            </button>
-          </li>
-        ))}
-        {Object.keys(mapData).length === 0 && <li className="empty">No fields set</li>}
-      </ul>
-    </section>
-  );
-}
-
-function SharedCounter({ doc }: { doc: Y.Doc }) {
-  const yMap = useMemo(() => doc.getMap<number>("counter"), [doc]);
-  const [count, setCount] = useState(() => yMap.get("value") ?? 0);
-
-  useEffect(() => {
-    const observer = () => setCount(yMap.get("value") ?? 0);
-    yMap.observe(observer);
-    return () => yMap.unobserve(observer);
-  }, [yMap]);
-
-  const increment = () => {
-    const current = yMap.get("value") ?? 0;
-    yMap.set("value", current + 1);
-  };
-
-  const decrement = () => {
-    const current = yMap.get("value") ?? 0;
-    yMap.set("value", current - 1);
-  };
-
-  return (
-    <section className="card glass">
-      <h2>Shared Counter</h2>
-      <div className="counter-container">
-        <button onClick={decrement} className="btn-circle">
-          -
-        </button>
-        <span className="count">{count}</span>
-        <button onClick={increment} className="btn-circle">
-          +
-        </button>
-      </div>
-    </section>
-  );
-}
-
-function SharedArray({ doc }: { doc: Y.Doc }) {
-  const yArray = useMemo(() => doc.getArray("list"), [doc]);
-  const [items, setItems] = useState<any[]>(() => yArray.toArray());
-
-  useEffect(() => {
-    const observer = () => setItems(yArray.toArray());
-    yArray.observe(observer);
-    return () => yArray.unobserve(observer);
-  }, [yArray]);
-
-  const pushItem = () => {
-    const val = prompt("Enter item value:");
-    if (val) yArray.push([val]);
-  };
-
-  return (
-    <section className="card glass">
-      <h2>Shared Array</h2>
-      <div className="map-controls">
-        <button onClick={pushItem} className="btn-primary">
-          Push Item
-        </button>
-      </div>
-      <div className="array-preview">
-        {items.map((it, i) => (
-          <div key={i} className="array-item">
-            {JSON.stringify(it)}
-            <button onClick={() => yArray.delete(i)} className="btn-mini">
-              ×
-            </button>
-          </div>
-        ))}
-        {items.length === 0 && <p className="empty">Array is empty</p>}
-      </div>
-    </section>
-  );
-}
-
-function DocStatus({ doc }: { doc: Y.Doc }) {
-  return (
-    <footer>
-      <div className="status-item">
-        <span className="dot online"></span>
-        Convex Synced
-      </div>
-      <div className="status-item">
-        <strong>GUID:</strong> {doc.guid.substring(0, 8)}...
-      </div>
-    </footer>
   );
 }

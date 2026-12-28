@@ -1,9 +1,9 @@
 import { convexTest } from "convex-test";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import * as Y from "yjs";
 
 import { modules, schema } from "../test.js";
-import { api } from "./_generated/api.js";
+import { api, internal } from "./_generated/api.js";
 
 function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
   const copy = new Uint8Array(bytes.byteLength);
@@ -11,46 +11,137 @@ function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
   return copy.buffer;
 }
 
-describe("y-convex component", () => {
-  it("pushes and pulls Yjs updates across documents", async () => {
+afterEach(() => {
+  vi.useRealTimers();
+});
+
+describe("y-convex component core engine", () => {
+  it("pushes and pulls Yjs updates incrementally with sequence cursors", async () => {
     const t = convexTest(schema, modules);
 
-    const clientDoc = new Y.Doc();
-    clientDoc.getText("content").insert(0, "hello convex");
-    const update = Y.encodeStateAsUpdate(clientDoc);
+    const doc = new Y.Doc();
+    const updates: Uint8Array[] = [];
+    doc.on("update", (u) => updates.push(u));
 
-    await t.mutation(api.lib.push, {
+    doc.getText("content").insert(0, "hello");
+    const first = await t.mutation(api.lib.push, {
       docId: "doc-1",
-      update: toArrayBuffer(update),
+      update: toArrayBuffer(updates[0]),
     });
+    expect(first).toEqual({ seq: 1, snapshotGeneration: 0, inserted: true });
 
-    const pulled = await t.query(api.lib.pull, { docId: "doc-1" });
+    doc.getText("content").insert(5, " convex");
+    const second = await t.mutation(api.lib.push, {
+      docId: "doc-1",
+      update: toArrayBuffer(updates[1]),
+    });
+    expect(second).toEqual({ seq: 2, snapshotGeneration: 0, inserted: true });
+
+    // Pull full history
+    const fullPull = await t.query(api.lib.pull, { docId: "doc-1" });
+    expect(fullPull.latestSeq).toBe(2);
+    expect(fullPull.needsResync).toBe(false);
+
     const replica = new Y.Doc();
-    Y.applyUpdate(replica, new Uint8Array(pulled));
-
+    Y.applyUpdate(replica, new Uint8Array(fullPull.update));
     expect(replica.getText("content").toString()).toBe("hello convex");
+
+    // Incremental pull afterSeq: 1 only gets update 2
+    const deltaPull = await t.query(api.lib.pull, {
+      docId: "doc-1",
+      afterSeq: 1,
+      snapshotGeneration: 0,
+    });
+    expect(deltaPull.latestSeq).toBe(2);
+    expect(deltaPull.needsResync).toBe(false);
+
+    const partial = new Y.Doc();
+    Y.applyUpdate(partial, updates[0]);
+    Y.applyUpdate(partial, new Uint8Array(deltaPull.update));
+    expect(partial.getText("content").toString()).toBe("hello convex");
   });
 
-  it("ignores empty updates on push", async () => {
+  it("syncs pure deletion updates (DeleteSet-only transactions)", async () => {
+    const t = convexTest(schema, modules);
+
+    const doc = new Y.Doc();
+    const updates: Uint8Array[] = [];
+    doc.on("update", (u) => updates.push(u));
+
+    doc.getText("content").insert(0, "delete me please");
+    doc.getMap("meta").set("k", "v");
+    doc.getArray("items").push(["a", "b"]);
+
+    for (const u of updates.splice(0)) {
+      await t.mutation(api.lib.push, {
+        docId: "doc-del",
+        update: toArrayBuffer(u),
+      });
+    }
+
+    // Perform pure deletions with zero new structs
+    doc.getText("content").delete(0, 10);
+    doc.getMap("meta").delete("k");
+    doc.getArray("items").delete(0, 1);
+
+    expect(updates.length).toBe(3);
+    for (const delUpdate of updates) {
+      const decoded = Y.decodeUpdate(delUpdate);
+      expect(decoded.structs.length).toBe(0);
+      expect(decoded.ds.clients.size).toBeGreaterThan(0);
+
+      const res = await t.mutation(api.lib.push, {
+        docId: "doc-del",
+        update: toArrayBuffer(delUpdate),
+      });
+      expect(res.inserted).toBe(true);
+    }
+
+    const pulled = await t.query(api.lib.pull, { docId: "doc-del" });
+    const replica = new Y.Doc();
+    Y.applyUpdate(replica, new Uint8Array(pulled.update));
+
+    expect(replica.getText("content").toString()).toBe("please");
+    expect(replica.getMap("meta").has("k")).toBe(false);
+    expect(replica.getArray("items").toArray()).toEqual(["b"]);
+  });
+
+  it("ignores empty updates and rejects oversized updates", async () => {
     const t = convexTest(schema, modules);
 
     const emptyDoc = new Y.Doc();
     const emptyUpdate = Y.encodeStateAsUpdate(emptyDoc);
 
-    await t.mutation(api.lib.push, {
+    const res = await t.mutation(api.lib.push, {
       docId: "doc-empty",
       update: toArrayBuffer(emptyUpdate),
     });
+    expect(res.inserted).toBe(false);
 
-    const rows = await t.run(async (ctx) => ctx.db.query("update").collect());
+    const rows = await t.run(async (ctx) => ctx.db.query("updates").collect());
     expect(rows).toHaveLength(0);
+
+    const bigDoc = new Y.Doc();
+    bigDoc.getText("t").insert(0, "x".repeat(2048));
+    await expect(
+      t.mutation(api.lib.push, {
+        docId: "doc-big",
+        update: toArrayBuffer(Y.encodeStateAsUpdate(bigDoc)),
+        maxUpdateBytes: 512,
+      }),
+    ).rejects.toThrow(/exceeds maximum allowed/);
   });
 
-  it("isolates updates by docId", async () => {
+  it("isolates updates by docId and syncs all Yjs shared types", async () => {
     const t = convexTest(schema, modules);
 
     const docA = new Y.Doc();
     docA.getText("content").insert(0, "alpha");
+    const frag = docA.getXmlFragment("xml");
+    const el = new Y.XmlElement("paragraph");
+    el.insert(0, [new Y.XmlText("rich text")]);
+    frag.insert(0, [el]);
+
     await t.mutation(api.lib.push, {
       docId: "doc-a",
       update: toArrayBuffer(Y.encodeStateAsUpdate(docA)),
@@ -58,29 +149,278 @@ describe("y-convex component", () => {
 
     const pulledB = await t.query(api.lib.pull, { docId: "doc-b" });
     const replicaB = new Y.Doc();
-    Y.applyUpdate(replicaB, new Uint8Array(pulledB));
-
+    Y.applyUpdate(replicaB, new Uint8Array(pulledB.update));
     expect(replicaB.getText("content").toString()).toBe("");
+
+    const pulledA = await t.query(api.lib.pull, { docId: "doc-a" });
+    const replicaA = new Y.Doc();
+    Y.applyUpdate(replicaA, new Uint8Array(pulledA.update));
+    expect(replicaA.getText("content").toString()).toBe("alpha");
+    expect(replicaA.getXmlFragment("xml").toJSON()).toBe("<paragraph>rich text</paragraph>");
   });
 
-  it("initializes a client with diff updates and server state vector", async () => {
+  it("compacts updates automatically on push into V2 snapshots and signals needsResync to lagging clients", async () => {
+    vi.useFakeTimers();
     const t = convexTest(schema, modules);
 
-    const serverSeed = new Y.Doc();
-    serverSeed.getText("content").insert(0, "from server");
+    const doc = new Y.Doc();
+    const updates: Uint8Array[] = [];
+    doc.on("update", (u) => updates.push(u));
+
+    for (let i = 0; i < 5; i++) {
+      doc.getText("content").insert(i, String(i));
+    }
+
+    for (const u of updates) {
+      await t.mutation(api.lib.push, {
+        docId: "doc-compact",
+        update: toArrayBuffer(u),
+        compactionThreshold: 5,
+      });
+    }
+
+    await t.finishAllScheduledFunctions(vi.runAllTimers);
+
+    const remainingUpdates = await t.run(async (ctx) =>
+      ctx.db
+        .query("updates")
+        .withIndex("by_doc_id_and_seq", (q) => q.eq("docId", "doc-compact"))
+        .collect(),
+    );
+    const snapshots = await t.run(async (ctx) =>
+      ctx.db
+        .query("snapshots")
+        .withIndex("by_doc_id", (q) => q.eq("docId", "doc-compact"))
+        .collect(),
+    );
+    expect(remainingUpdates).toHaveLength(0);
+    expect(snapshots).toHaveLength(1);
+    expect(snapshots[0].generation).toBe(1);
+    expect(snapshots[0].upToSeq).toBe(5);
+
+    // Lagging client stuck at afterSeq: 2, snapshotGeneration: 0 gets needsResync: true
+    const laggingPull = await t.query(api.lib.pull, {
+      docId: "doc-compact",
+      afterSeq: 2,
+      snapshotGeneration: 0,
+    });
+    expect(laggingPull.needsResync).toBe(true);
+    expect(laggingPull.snapshotGeneration).toBe(1);
+
+    // Client already caught up at afterSeq: 5 does NOT need resync
+    const caughtUpPull = await t.query(api.lib.pull, {
+      docId: "doc-compact",
+      afterSeq: 5,
+      snapshotGeneration: 0,
+    });
+    expect(caughtUpPull.needsResync).toBe(false);
+
+    // Fresh client initializes cleanly from compacted V2 snapshot
+    const freshClient = new Y.Doc();
+    const initRes = await t.action(api.lib.init, {
+      docId: "doc-compact",
+      stateVector: toArrayBuffer(Y.encodeStateVector(freshClient)),
+    });
+    expect(initRes.snapshotGeneration).toBe(1);
+    expect(initRes.latestSeq).toBe(5);
+    expect(initRes.update).not.toBeNull();
+    Y.applyUpdate(freshClient, new Uint8Array(initRes.update!));
+    expect(freshClient.getText("content").toString()).toBe("01234");
+
+    // Calling compactDocument when there are 0 updates does not crash
+    await t.action(internal.lib.compactDocument, {
+      docId: "doc-compact",
+      lockTimestamp: Date.now(),
+    });
+  });
+
+  it("offloads large initial diffs to Convex Storage URL", async () => {
+    vi.useFakeTimers();
+    const t = convexTest(schema, modules);
+
+    const doc = new Y.Doc();
+    doc.getText("content").insert(0, "a".repeat(1024));
     await t.mutation(api.lib.push, {
-      docId: "doc-init",
-      update: toArrayBuffer(Y.encodeStateAsUpdate(serverSeed)),
+      docId: "doc-offload",
+      update: toArrayBuffer(Y.encodeStateAsUpdate(doc)),
     });
 
     const freshClient = new Y.Doc();
-    const { update, serverStateVector } = await t.action(api.lib.init, {
-      docId: "doc-init",
+    const initRes = await t.action(api.lib.init, {
+      docId: "doc-offload",
       stateVector: toArrayBuffer(Y.encodeStateVector(freshClient)),
+      inlineThresholdBytes: 64,
     });
 
-    Y.applyUpdate(freshClient, new Uint8Array(update));
-    expect(freshClient.getText("content").toString()).toBe("from server");
-    expect(new Uint8Array(serverStateVector).byteLength).toBeGreaterThan(0);
+    expect(initRes.update).toBeNull();
+    expect(initRes.updateUrl).toBeTypeOf("string");
+    expect(initRes.updateEncoding).toBe("v2");
+  });
+
+  it("supports cloneDoc, setDocConfig, getDocMeta, and deleteDoc cleanup", async () => {
+    const t = convexTest(schema, modules);
+
+    await t.mutation(api.lib.setDocConfig, {
+      docId: "src-doc",
+      gcDisabled: true,
+    });
+
+    const doc = new Y.Doc({ gc: false });
+    doc.getText("content").insert(0, "clonable content");
+    await t.mutation(api.lib.push, {
+      docId: "src-doc",
+      update: toArrayBuffer(Y.encodeStateAsUpdate(doc)),
+    });
+
+    const meta = await t.query(api.lib.getDocMeta, { docId: "src-doc" });
+    expect(meta?.gcDisabled).toBe(true);
+    expect(meta?.seq).toBe(1);
+
+    await t.action(api.lib.cloneDoc, {
+      sourceDocId: "src-doc",
+      targetDocId: "cloned-doc",
+    });
+
+    const clonedState = await t.action(api.lib.getDocState, {
+      docId: "cloned-doc",
+      format: "v1",
+    });
+    const clonedDoc = new Y.Doc();
+    Y.applyUpdate(clonedDoc, new Uint8Array(clonedState.state));
+    expect(clonedDoc.getText("content").toString()).toBe("clonable content");
+
+    const deleted = await t.mutation(api.lib.deleteDoc, { docId: "src-doc" });
+    expect(deleted.deletedUpdates).toBe(1);
+    expect(await t.query(api.lib.getDocMeta, { docId: "src-doc" })).toBeNull();
+  });
+});
+
+describe("y-convex awareness module", () => {
+  it("stores, queries, removes, and expires per-client awareness rows", async () => {
+    vi.useFakeTimers();
+    const t = convexTest(schema, modules);
+
+    const payload1 = new Uint8Array([1, 2, 3, 4]);
+    const payload2 = new Uint8Array([5, 6, 7, 8]);
+
+    await t.mutation(api.awareness.pushAwareness, {
+      docId: "room-1",
+      clientId: 101,
+      update: toArrayBuffer(payload1),
+      ttlMs: 10_000,
+    });
+    await t.mutation(api.awareness.pushAwareness, {
+      docId: "room-1",
+      clientId: 202,
+      update: toArrayBuffer(payload2),
+      ttlMs: 10_000,
+    });
+
+    const rows = await t.query(api.awareness.pullAwareness, {
+      docId: "room-1",
+    });
+    expect(rows).toHaveLength(2);
+    expect(rows.map((r) => r.clientId).sort((a, b) => a - b)).toEqual([101, 202]);
+
+    await t.mutation(api.awareness.removeAwareness, {
+      docId: "room-1",
+      clientId: 101,
+    });
+    const afterRemove = await t.query(api.awareness.pullAwareness, {
+      docId: "room-1",
+    });
+    expect(afterRemove).toHaveLength(1);
+    expect(afterRemove[0].clientId).toBe(202);
+
+    // Advance timers past TTL so scheduled cleanup deletes client 202
+    vi.advanceTimersByTime(11_000);
+    await t.finishAllScheduledFunctions(vi.runAllTimers);
+
+    const afterExpiry = await t.query(api.awareness.pullAwareness, {
+      docId: "room-1",
+    });
+    expect(afterExpiry).toHaveLength(0);
+  });
+});
+
+describe("y-convex version history module", () => {
+  it("saves, lists, reads, restores, deletes versions and enforces docId isolation", async () => {
+    const t = convexTest(schema, modules);
+
+    await t.mutation(api.lib.setDocConfig, {
+      docId: "doc-ver",
+      gcDisabled: true,
+    });
+
+    const doc = new Y.Doc({ gc: false });
+    doc.getText("content").insert(0, "version one");
+    await t.mutation(api.lib.push, {
+      docId: "doc-ver",
+      update: toArrayBuffer(Y.encodeStateAsUpdate(doc)),
+    });
+
+    const v1 = await t.action(api.versions.saveVersion, {
+      docId: "doc-ver",
+      name: "v1",
+      createdBy: "alice",
+    });
+    expect(v1.name).toBe("v1");
+    expect(v1.seq).toBe(1);
+
+    doc.getText("content").insert(11, " -> version two");
+    await t.mutation(api.lib.push, {
+      docId: "doc-ver",
+      update: toArrayBuffer(Y.encodeStateAsUpdate(doc)),
+    });
+
+    const v2 = await t.action(api.versions.saveVersion, {
+      docId: "doc-ver",
+      name: "v2",
+    });
+    expect(v2.seq).toBe(2);
+
+    const list = await t.query(api.versions.listVersions, { docId: "doc-ver" });
+    expect(list).toHaveLength(2);
+
+    const v1State = await t.action(api.versions.getVersionState, {
+      docId: "doc-ver",
+      versionId: v1.versionId,
+      format: "v1",
+    });
+    expect(v1State).not.toBeNull();
+    expect(v1State?.yjsSnapshot).not.toBeNull();
+    const hydratedV1 = new Y.Doc();
+    Y.applyUpdate(hydratedV1, new Uint8Array(v1State!.state));
+    expect(hydratedV1.getText("content").toString()).toBe("version one");
+
+    // Cross-document IDOR guard rejects mismatched docId
+    await expect(
+      t.action(api.versions.getVersionState, {
+        docId: "other-doc",
+        versionId: v1.versionId,
+      }),
+    ).rejects.toThrow(/does not belong/);
+
+    // Restore back to v1
+    await t.action(api.versions.restoreVersion, {
+      docId: "doc-ver",
+      versionId: v1.versionId,
+    });
+
+    const restored = await t.action(api.lib.getDocState, {
+      docId: "doc-ver",
+      format: "v1",
+    });
+    const restoredDoc = new Y.Doc();
+    Y.applyUpdate(restoredDoc, new Uint8Array(restored.state));
+    expect(restoredDoc.getText("content").toString()).toBe("version one");
+
+    // Delete v2
+    const deleted = await t.mutation(api.versions.deleteVersion, {
+      docId: "doc-ver",
+      versionId: v2.versionId,
+    });
+    expect(deleted).toBe(true);
+    expect(await t.query(api.versions.listVersions, { docId: "doc-ver" })).toHaveLength(1);
   });
 });

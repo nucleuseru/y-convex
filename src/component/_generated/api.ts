@@ -8,7 +8,10 @@
  * @module
  */
 
+import type * as awareness from "../awareness.js";
 import type * as lib from "../lib.js";
+import type * as utils from "../utils.js";
+import type * as versions from "../versions.js";
 
 import type {
   ApiFromModules,
@@ -18,7 +21,10 @@ import type {
 import { anyApi, componentsGeneric } from "convex/server";
 
 const fullApi: ApiFromModules<{
+  awareness: typeof awareness;
   lib: typeof lib;
+  utils: typeof utils;
+  versions: typeof versions;
 }> = anyApi as any;
 
 /**

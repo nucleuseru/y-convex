@@ -37,6 +37,11 @@
       "types": "./dist/react/index.d.ts",
       "default": "./dist/react/index.js"
     },
+    "./provider": {
+      "@convex-dev/component-source": "./src/provider/index.ts",
+      "types": "./dist/provider/index.d.ts",
+      "default": "./dist/provider/index.js"
+    },
     "./_generated/component.js": {
       "@convex-dev/component-source": "./src/component/_generated/component.ts",
       "types": "./dist/component/_generated/component.d.ts"
@@ -80,6 +85,10 @@
     "fallow:audit": "fallow audit --base main",
     "hooks:install": "git config core.hooksPath .githooks",
     "prepare": "git rev-parse --git-dir >/dev/null 2>&1 && git config core.hooksPath .githooks || true"
+  },
+  "dependencies": {
+    "lib0": "^0.2.121",
+    "y-protocols": "^1.0.7"
   },
   "devDependencies": {
     "@edge-runtime/vm": "^5.0.0",

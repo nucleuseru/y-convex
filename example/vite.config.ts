@@ -5,6 +5,9 @@ import { defineConfig } from "vite";
 export default defineConfig({
   envDir: "../",
   plugins: [react()],
+  server: {
+    allowedHosts: [".trycloudflare.com"],
+  },
   resolve: {
     conditions: ["@convex-dev/component-source"],
   },
