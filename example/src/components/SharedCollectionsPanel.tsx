@@ -1,47 +1,40 @@
-import { useEffect, useMemo, useState } from "react";
+import { useState } from "react";
+import { useY, useYArray, useYDoc, useYMap, useYXmlFragment } from "y-convex/react";
 import * as Y from "yjs";
 
 interface SharedCollectionsPanelProps {
-  doc: Y.Doc;
   readOnly: boolean;
 }
 
-export function SharedCollectionsPanel({ doc, readOnly }: SharedCollectionsPanelProps) {
+export function SharedCollectionsPanel({ readOnly }: SharedCollectionsPanelProps) {
   return (
     <>
-      <MapCard doc={doc} readOnly={readOnly} />
-      <ArrayCard doc={doc} readOnly={readOnly} />
-      <XmlFragmentCard doc={doc} readOnly={readOnly} />
+      <MapCard readOnly={readOnly} />
+      <ArrayCard readOnly={readOnly} />
+      <XmlFragmentCard readOnly={readOnly} />
     </>
   );
 }
 
-function MapCard({ doc, readOnly }: SharedCollectionsPanelProps) {
-  const yMap = useMemo(() => doc.getMap<string>("settings"), [doc]);
-  const [entries, setEntries] = useState<Array<[string, string]>>(() => Array.from(yMap.entries()));
+function MapCard({ readOnly }: SharedCollectionsPanelProps) {
+  const { data, set, delete: deleteKey } = useYMap<string>("settings");
+  const entries = Object.entries(data);
   const [keyInput, setKeyInput] = useState("");
   const [valInput, setValInput] = useState("");
-
-  useEffect(() => {
-    const sync = () => setEntries(Array.from(yMap.entries()));
-    sync();
-    yMap.observe(sync);
-    return () => yMap.unobserve(sync);
-  }, [yMap]);
 
   const handleAdd = (e: React.FormEvent) => {
     e.preventDefault();
     if (readOnly || !keyInput.trim()) return;
-    yMap.set(keyInput.trim(), valInput.trim() || "true");
+    set(keyInput.trim(), valInput.trim() || "true");
     setKeyInput("");
     setValInput("");
   };
 
   return (
-    <section className="card glass">
+    <section className="card">
       <div className="card-header">
         <h2>Y.Map</h2>
-        <span className="badge">{entries.length} keys</span>
+        <span className="badge">{entries.length}</span>
       </div>
       <form onSubmit={handleAdd} className="inline-form">
         <input
@@ -68,7 +61,7 @@ function MapCard({ doc, readOnly }: SharedCollectionsPanelProps) {
             <span className="key">{key}</span>
             <span className="val">{val}</span>
             <button
-              onClick={() => yMap.delete(key)}
+              onClick={() => deleteKey(key)}
               disabled={readOnly}
               className="btn-icon"
               title="Delete key"
@@ -83,36 +76,28 @@ function MapCard({ doc, readOnly }: SharedCollectionsPanelProps) {
   );
 }
 
-function ArrayCard({ doc, readOnly }: SharedCollectionsPanelProps) {
-  const yArray = useMemo(() => doc.getArray<string>("list"), [doc]);
-  const [items, setItems] = useState<string[]>(() => yArray.toArray());
+function ArrayCard({ readOnly }: SharedCollectionsPanelProps) {
+  const { items, push, insert, delete: deleteAt } = useYArray<string>("list");
   const [input, setInput] = useState("");
-
-  useEffect(() => {
-    const sync = () => setItems(yArray.toArray());
-    sync();
-    yArray.observe(sync);
-    return () => yArray.unobserve(sync);
-  }, [yArray]);
 
   const handlePush = (e: React.FormEvent) => {
     e.preventDefault();
     if (readOnly || !input.trim()) return;
-    yArray.push([input.trim()]);
+    push([input.trim()]);
     setInput("");
   };
 
   const handlePrepend = () => {
     if (readOnly || !input.trim()) return;
-    yArray.unshift([input.trim()]);
+    insert(0, [input.trim()]);
     setInput("");
   };
 
   return (
-    <section className="card glass">
+    <section className="card">
       <div className="card-header">
         <h2>Y.Array</h2>
-        <span className="badge">{items.length} items</span>
+        <span className="badge">{items.length}</span>
       </div>
       <form onSubmit={handlePush} className="inline-form">
         <input
@@ -140,7 +125,7 @@ function ArrayCard({ doc, readOnly }: SharedCollectionsPanelProps) {
             <span className="key">#{idx}</span>
             <span className="val">{item}</span>
             <button
-              onClick={() => yArray.delete(idx, 1)}
+              onClick={() => deleteAt(idx, 1)}
               disabled={readOnly}
               className="btn-icon"
               title="Delete item"
@@ -177,22 +162,12 @@ function readXmlNodes(fragment: Y.XmlFragment): XmlNodeSummary[] {
   return nodes;
 }
 
-function XmlFragmentCard({ doc, readOnly }: SharedCollectionsPanelProps) {
-  const yXml = useMemo(() => doc.getXmlFragment("xml"), [doc]);
-  const [nodes, setNodes] = useState<XmlNodeSummary[]>(() => readXmlNodes(yXml));
-  const [serialized, setSerialized] = useState(() => yXml.toJSON());
+function XmlFragmentCard({ readOnly }: SharedCollectionsPanelProps) {
+  const doc = useYDoc();
+  const { json: serialized, yXmlFragment } = useYXmlFragment("xml");
+  const nodes = useY(yXmlFragment, readXmlNodes);
   const [textInput, setTextInput] = useState("");
   const [tagName, setTagName] = useState<"paragraph" | "heading">("paragraph");
-
-  useEffect(() => {
-    const sync = () => {
-      setNodes(readXmlNodes(yXml));
-      setSerialized(yXml.toJSON());
-    };
-    sync();
-    yXml.observeDeep(sync);
-    return () => yXml.unobserveDeep(sync);
-  }, [yXml]);
 
   const handleAddNode = (e: React.FormEvent) => {
     e.preventDefault();
@@ -201,14 +176,14 @@ function XmlFragmentCard({ doc, readOnly }: SharedCollectionsPanelProps) {
       const el = new Y.XmlElement(tagName);
       el.setAttribute("bold", "false");
       el.insert(0, [new Y.XmlText(textInput.trim())]);
-      yXml.insert(yXml.length, [el]);
+      yXmlFragment.insert(yXmlFragment.length, [el]);
     });
     setTextInput("");
   };
 
   const toggleBold = (index: number) => {
     if (readOnly) return;
-    const child = yXml.get(index);
+    const child = yXmlFragment.get(index);
     if (child instanceof Y.XmlElement) {
       const next = child.getAttribute("bold") === "true" ? "false" : "true";
       child.setAttribute("bold", next);
@@ -216,10 +191,10 @@ function XmlFragmentCard({ doc, readOnly }: SharedCollectionsPanelProps) {
   };
 
   return (
-    <section className="card glass">
+    <section className="card">
       <div className="card-header">
         <h2>Y.XmlFragment</h2>
-        <span className="badge">{nodes.length} nodes</span>
+        <span className="badge">{nodes.length}</span>
       </div>
       <form onSubmit={handleAddNode} className="inline-form">
         <select
@@ -257,9 +232,10 @@ function XmlFragmentCard({ doc, readOnly }: SharedCollectionsPanelProps) {
               {node.bold ? "Unbold" : "Bold"}
             </button>
             <button
-              onClick={() => yXml.delete(node.index, 1)}
+              onClick={() => yXmlFragment.delete(node.index, 1)}
               disabled={readOnly}
               className="btn-icon"
+              title="Delete node"
             >
               ×
             </button>

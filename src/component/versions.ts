@@ -5,7 +5,7 @@ import { api, internal } from "./_generated/api";
 import type { Doc, Id } from "./_generated/dataModel";
 import { action, internalMutation, internalQuery, mutation, query } from "./_generated/server";
 import { loadDocStateV2 } from "./lib";
-import { encodingValidator } from "./schema";
+import { encodingValidator, storeDocumentOptionsValidator } from "./schema";
 import { toArrayBuffer, type UpdateEncoding } from "./utils";
 
 const versionSummaryValidator = v.object({
@@ -180,6 +180,7 @@ export const restoreVersion = action({
      * When omitted, the stored server state is replaced directly with the version's V2 snapshot.
      */
     compensatingUpdate: v.optional(v.bytes()),
+    onStoreDocument: v.optional(storeDocumentOptionsValidator),
   },
   returns: v.object({
     docId: v.string(),
@@ -212,6 +213,7 @@ export const restoreVersion = action({
       } = await ctx.runMutation(api.lib.push, {
         docId: version.docId,
         update: args.compensatingUpdate,
+        onStoreDocument: args.onStoreDocument,
       });
       return {
         docId: version.docId,
@@ -234,6 +236,7 @@ export const restoreVersion = action({
         {
           docId: version.docId,
           fileId: newFileId,
+          onStoreDocument: args.onStoreDocument,
         },
       );
       return {

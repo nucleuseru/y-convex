@@ -7,9 +7,9 @@ interface EventLogPanelProps {
 
 export function EventLogPanel({ logs, onClear }: EventLogPanelProps) {
   return (
-    <section className="card glass">
+    <section className="card">
       <div className="card-header">
-        <h2>ConvexProvider Events (ObservableV2)</h2>
+        <h2>Event Log</h2>
         <button onClick={onClear} className="btn-secondary btn-xs">
           Clear ({logs.length})
         </button>

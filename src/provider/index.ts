@@ -1,4 +1,5 @@
 import type { FunctionArgs, FunctionReference, FunctionReturnType } from "convex/server";
+import type { GenericId } from "convex/values";
 import { ObservableV2 } from "lib0/observable";
 import {
   Awareness,
@@ -49,7 +50,14 @@ export interface YConvexSyncApi {
   push: FunctionReference<
     "mutation",
     "public",
-    { docId: string; update: ArrayBuffer },
+    { docId: string; update: ArrayBuffer; encoding?: "v1" | "v2" },
+    YConvexPushResult
+  >;
+  generateUploadUrl?: FunctionReference<"mutation", "public", { docId: string }, string>;
+  pushLarge?: FunctionReference<
+    "action",
+    "public",
+    { docId: string; storageId: GenericId<"_storage">; encoding?: "v1" | "v2" },
     YConvexPushResult
   >;
   pull: FunctionReference<
@@ -116,6 +124,7 @@ export type ConvexProviderEvents = {
   sync: (isSynced: boolean) => void;
   synced: (event: { state: boolean }) => void;
   status: (event: { status: ConnectionStatus }) => void;
+  unsyncedChanges: (event: { count: number; hasUnsyncedChanges: boolean }) => void;
   "connection-error": (error: Error) => void;
   awareness: (states: Map<number, Record<string, unknown>>) => void;
   "subdoc-provider": (event: { guid: string; subdoc: Y.Doc; provider: ConvexProvider }) => void;
@@ -153,7 +162,11 @@ export interface ConvexProviderOptions {
   subdocId?: (parentDocId: string, subdoc: Y.Doc) => string;
   /** Maximum exponential backoff delay in ms for retrying failed sync/push calls (default: 10_000). */
   maxRetryDelayMs?: number;
-  /** Custom fetch implementation for downloading large offloaded snapshots. */
+  /** Byte threshold above which outbound updates are V2-encoded before pushing (default: 16 KiB). */
+  v2EncodeThresholdBytes?: number;
+  /** Byte threshold above which V2 outbound updates are uploaded to Convex Storage via `pushLarge` (default: 512 KiB). */
+  maxInlinePushBytes?: number;
+  /** Custom fetch implementation for downloading offloaded snapshots and uploading large pushes. */
   fetch?: typeof globalThis.fetch;
 }
 
@@ -237,10 +250,15 @@ export class ConvexProvider extends ObservableV2<ConvexProviderEvents> {
   private readonly syncSubdocs: boolean;
   private readonly mapSubdocId: (parentDocId: string, subdoc: Y.Doc) => string;
   private readonly maxRetryDelayMs: number;
+  private readonly v2EncodeThresholdBytes: number;
+  private readonly maxInlinePushBytes: number;
   private readonly fetchFn: typeof globalThis.fetch | undefined;
 
   private connectionStatus: ConnectionStatus = "disconnected";
   private syncedState = false;
+  private whenSyncedPromise: Promise<void>;
+  private resolveWhenSynced: (() => void) | undefined;
+  private readonly waitForSyncRejecters: Set<(error: Error) => void> = new Set();
   private shouldConnect = false;
   private destroyed = false;
   private syncAttemptId = 0;
@@ -250,6 +268,8 @@ export class ConvexProvider extends ObservableV2<ConvexProviderEvents> {
   private snapshotGeneration = 0;
 
   private pendingUpdates: Uint8Array[] = [];
+  private inFlightUpdateCount = 0;
+  private lastEmittedUnsyncedCount = 0;
   private flushTimer: ReturnType<typeof setTimeout> | undefined;
   private retryTimer: ReturnType<typeof setTimeout> | undefined;
   private retryAttempt = 0;
@@ -299,7 +319,13 @@ export class ConvexProvider extends ObservableV2<ConvexProviderEvents> {
     this.syncSubdocs = options.subdocs ?? true;
     this.mapSubdocId = options.subdocId ?? ((parentId, subdoc) => `${parentId}:${subdoc.guid}`);
     this.maxRetryDelayMs = Math.max(1_000, options.maxRetryDelayMs ?? 10_000);
+    this.v2EncodeThresholdBytes = Math.max(0, options.v2EncodeThresholdBytes ?? 16 * 1024);
+    this.maxInlinePushBytes = Math.max(1_024, options.maxInlinePushBytes ?? 512 * 1024);
     this.fetchFn = options.fetch ?? globalThis.fetch;
+
+    this.whenSyncedPromise = new Promise<void>((resolve) => {
+      this.resolveWhenSynced = resolve;
+    });
 
     this.doc.on("update", this.handleDocUpdate);
     this.awareness.on("update", this.handleAwarenessUpdate);
@@ -321,6 +347,85 @@ export class ConvexProvider extends ObservableV2<ConvexProviderEvents> {
     return this.syncedState;
   }
 
+  /** Compatibility alias for `synced` (used by some Tiptap/Hocuspocus integrations). */
+  get isSynced(): boolean {
+    return this.syncedState;
+  }
+
+  /** Compatibility alias for `doc` (used by some Tiptap/Hocuspocus integrations). */
+  get document(): Y.Doc {
+    return this.doc;
+  }
+
+  /**
+   * Promise that resolves when the provider reaches the synced state.
+   * Resets to a fresh pending promise on `disconnect()` or `resync()`.
+   * Intentionally remains pending on `destroy()` to avoid unhandled rejections in React StrictMode.
+   * Use `waitForSync(signal)` when you want cancellation/destruction to reject.
+   */
+  get whenSynced(): Promise<void> {
+    return this.whenSyncedPromise;
+  }
+
+  /** Number of queued or in-flight local updates not yet acknowledged by Convex. */
+  get unsyncedChanges(): number {
+    if (this.readOnly) return 0;
+    return this.pendingUpdates.length + this.inFlightUpdateCount;
+  }
+
+  /** Whether there are local edits not yet acknowledged by Convex. */
+  get hasUnsyncedChanges(): boolean {
+    return this.unsyncedChanges > 0;
+  }
+
+  /**
+   * Imperatively awaits synchronization, rejecting if `signal` aborts or if the
+   * provider is destroyed before syncing completes.
+   */
+  public waitForSync(signal?: AbortSignal): Promise<void> {
+    if (this.syncedState) {
+      return Promise.resolve();
+    }
+    if (this.destroyed) {
+      return Promise.reject(new Error("ConvexProvider was destroyed before sync"));
+    }
+    if (signal?.aborted) {
+      return Promise.reject(toError(signal.reason ?? new Error("waitForSync aborted")));
+    }
+
+    return new Promise<void>((resolve, reject) => {
+      const cleanup = () => {
+        this.off("sync", onSync);
+        this.waitForSyncRejecters.delete(onDestroy);
+        if (signal) {
+          signal.removeEventListener("abort", onAbort);
+        }
+      };
+
+      const onSync = (synced: boolean) => {
+        if (!synced) return;
+        cleanup();
+        resolve();
+      };
+
+      const onDestroy = (error: Error) => {
+        cleanup();
+        reject(error);
+      };
+
+      const onAbort = () => {
+        cleanup();
+        reject(toError(signal?.reason ?? new Error("waitForSync aborted")));
+      };
+
+      this.on("sync", onSync);
+      this.waitForSyncRejecters.add(onDestroy);
+      if (signal) {
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
+    });
+  }
+
   private setStatus(next: ConnectionStatus) {
     if (this.connectionStatus === next) return;
     this.connectionStatus = next;
@@ -330,8 +435,23 @@ export class ConvexProvider extends ObservableV2<ConvexProviderEvents> {
   private setSynced(next: boolean) {
     if (this.syncedState === next) return;
     this.syncedState = next;
+    if (next) {
+      this.resolveWhenSynced?.();
+      this.resolveWhenSynced = undefined;
+    } else if (!this.resolveWhenSynced) {
+      this.whenSyncedPromise = new Promise<void>((resolve) => {
+        this.resolveWhenSynced = resolve;
+      });
+    }
     this.emit("sync", [next]);
     this.emit("synced", [{ state: next }]);
+  }
+
+  private emitUnsyncedChangesIfChanged(): void {
+    const count = this.unsyncedChanges;
+    if (count === this.lastEmittedUnsyncedCount) return;
+    this.lastEmittedUnsyncedCount = count;
+    this.emit("unsyncedChanges", [{ count, hasUnsyncedChanges: count > 0 }]);
   }
 
   public connect(): void {
@@ -415,24 +535,38 @@ export class ConvexProvider extends ObservableV2<ConvexProviderEvents> {
       while (this.pendingUpdates.length > 0 && !this.destroyed) {
         const batch = this.pendingUpdates;
         this.pendingUpdates = [];
+        this.inFlightUpdateCount = batch.length;
         const merged = batch.length === 1 ? batch[0] : Y.mergeUpdates(batch);
 
         if (!hasUpdateContent(merged)) {
+          this.inFlightUpdateCount = 0;
+          this.emitUnsyncedChangesIfChanged();
           continue;
         }
 
         try {
-          const result = await this.client.mutation(this.api.push, {
-            docId: this.docId,
-            update: toArrayBuffer(merged),
-          });
+          const { result, usedLargePush } = await this.sendUpdate(merged);
           this.retryAttempt = 0;
-          if (result.seq > this.appliedSeq) {
+          this.inFlightUpdateCount = 0;
+          this.emitUnsyncedChangesIfChanged();
+
+          if (usedLargePush && result.inserted) {
+            if (result.seq === this.appliedSeq + 1) {
+              this.appliedSeq = result.seq;
+              this.subscribedAfterSeq = result.seq;
+              this.snapshotGeneration = result.snapshotGeneration;
+              if (this.shouldConnect && !this.destroyed) {
+                this.subscribePull();
+              }
+            }
+          } else if (result.seq > this.appliedSeq) {
             this.appliedSeq = result.seq;
           }
         } catch (err) {
           // Put failed batch back at the front so edits are never lost
           this.pendingUpdates = [merged, ...this.pendingUpdates];
+          this.inFlightUpdateCount = 0;
+          this.emitUnsyncedChangesIfChanged();
           this.emit("connection-error", [toError(err)]);
           this.scheduleRetry(() => {
             void this.flush();
@@ -473,7 +607,77 @@ export class ConvexProvider extends ObservableV2<ConvexProviderEvents> {
       this.awareness.destroy();
     }
 
+    const destroyError = new Error("ConvexProvider was destroyed before sync");
+    for (const rejectWaiter of Array.from(this.waitForSyncRejecters)) {
+      rejectWaiter(destroyError);
+    }
+    this.waitForSyncRejecters.clear();
+
     super.destroy();
+  }
+
+  private async sendUpdate(
+    mergedV1: Uint8Array,
+  ): Promise<{ result: YConvexPushResult; usedLargePush: boolean }> {
+    if (mergedV1.byteLength < this.v2EncodeThresholdBytes) {
+      const result = await this.client.mutation(this.api.push, {
+        docId: this.docId,
+        update: toArrayBuffer(mergedV1),
+      });
+      return { result, usedLargePush: false };
+    }
+
+    const v2Bytes = Y.convertUpdateFormatV1ToV2(mergedV1);
+    if (v2Bytes.byteLength <= this.maxInlinePushBytes) {
+      const result = await this.client.mutation(this.api.push, {
+        docId: this.docId,
+        update: toArrayBuffer(v2Bytes),
+        encoding: "v2",
+      });
+      return { result, usedLargePush: false };
+    }
+
+    if (this.api.generateUploadUrl && this.api.pushLarge) {
+      if (!this.fetchFn) {
+        throw new Error(
+          "ConvexProvider requires a `fetch` implementation to upload large Yjs updates",
+        );
+      }
+
+      const uploadUrl = await this.client.mutation(this.api.generateUploadUrl, {
+        docId: this.docId,
+      });
+      const response = await this.fetchFn(uploadUrl, {
+        method: "POST",
+        headers: { "Content-Type": "application/octet-stream" },
+        body: toArrayBuffer(v2Bytes),
+      });
+      if (!response.ok) {
+        throw new Error(`Failed to upload large Yjs update: HTTP ${response.status}`);
+      }
+      const json: unknown = await response.json();
+      const storageId =
+        json && typeof json === "object" && "storageId" in json ? json.storageId : undefined;
+      if (typeof storageId !== "string" || storageId.length === 0) {
+        throw new Error("Large update upload did not return a valid storageId");
+      }
+
+      const result = await this.client.action(this.api.pushLarge, {
+        docId: this.docId,
+        // Convex storage upload endpoint returns a valid Id<"_storage"> string
+        // oxlint-disable-next-line typescript/no-unsafe-type-assertion
+        storageId: storageId as GenericId<"_storage">,
+        encoding: "v2",
+      });
+      return { result, usedLargePush: true };
+    }
+
+    const result = await this.client.mutation(this.api.push, {
+      docId: this.docId,
+      update: toArrayBuffer(v2Bytes),
+      encoding: "v2",
+    });
+    return { result, usedLargePush: false };
   }
 
   private async performSync(): Promise<void> {
@@ -516,6 +720,7 @@ export class ConvexProvider extends ObservableV2<ConvexProviderEvents> {
         const localDiff = Y.encodeStateAsUpdate(this.doc, new Uint8Array(result.serverStateVector));
         if (hasUpdateContent(localDiff)) {
           this.pendingUpdates.unshift(localDiff);
+          this.emitUnsyncedChangesIfChanged();
         }
       }
 
@@ -734,6 +939,7 @@ export class ConvexProvider extends ObservableV2<ConvexProviderEvents> {
     if (this.readOnly) return;
 
     this.pendingUpdates.push(update);
+    this.emitUnsyncedChangesIfChanged();
 
     if (!this.syncedState || !this.shouldConnect) return;
 
@@ -834,6 +1040,8 @@ export class ConvexProvider extends ObservableV2<ConvexProviderEvents> {
       subdocs: this.syncSubdocs,
       subdocId: this.mapSubdocId,
       maxRetryDelayMs: this.maxRetryDelayMs,
+      v2EncodeThresholdBytes: this.v2EncodeThresholdBytes,
+      maxInlinePushBytes: this.maxInlinePushBytes,
       fetch: this.fetchFn,
     });
     this.subdocs.set(subdoc.guid, childProvider);

@@ -5,7 +5,6 @@ export interface CursorRange {
 
 export interface UserPresence extends Record<string, unknown> {
   name: string;
-  color: string;
   status: "online" | "editing" | "reviewing";
   cursor?: CursorRange | null;
 }

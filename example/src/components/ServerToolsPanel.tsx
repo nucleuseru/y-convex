@@ -21,6 +21,7 @@ interface InspectionResult {
 export function ServerToolsPanel({ docId, onSwitchDoc, onDocDeleted }: ServerToolsPanelProps) {
   const docMeta = useQuery(api.documents.getDocMeta, { docId });
   const docSettings = useQuery(api.documents.getDocSettings, { docId });
+  const docProjection = useQuery(api.documents.getDocProjection, { docId });
 
   const setServerReadOnly = useMutation(api.documents.setServerReadOnly);
   const setDocConfig = useMutation(api.documents.setDocConfig);
@@ -55,11 +56,11 @@ export function ServerToolsPanel({ docId, onSwitchDoc, onDocDeleted }: ServerToo
   const gcDisabled = docMeta?.gcDisabled ?? false;
 
   return (
-    <section className="card glass span-2">
+    <section className="card">
       <div className="card-header">
-        <h2>Server-Side API (YConvex Class + Auth &amp; Lifecycle Hooks)</h2>
-        <span className={`badge ${serverLocked ? "badge-warn" : "badge-ok"}`}>
-          {serverLocked ? "Server Locked (checkWrite denies)" : "Server Writable"}
+        <h2>Server &amp; Lifecycle Hooks</h2>
+        <span className={`badge ${serverLocked ? "badge-inverted" : ""}`}>
+          {serverLocked ? "Server Locked" : "Writable"}
         </span>
       </div>
 
@@ -86,9 +87,32 @@ export function ServerToolsPanel({ docId, onSwitchDoc, onDocDeleted }: ServerToo
         </div>
         <div className="metric-box">
           <span className="metric-label">last push bytes</span>
-          <strong>{docSettings?.lastUpdateBytes ?? 0} B</strong>
+          <strong>
+            {docSettings?.lastUpdateBytes ?? 0} B{docSettings?.lastPushWasLarge ? " (large)" : ""}
+          </strong>
+        </div>
+        <div className="metric-box">
+          <span className="metric-label">onStoreDocument runs</span>
+          <strong>{docProjection?.projectionCount ?? 0}</strong>
+        </div>
+        <div className="metric-box">
+          <span className="metric-label">projected words</span>
+          <strong>{docProjection?.wordCount ?? 0}</strong>
         </div>
       </div>
+
+      {docProjection && (
+        <div className="sub-panel">
+          <span className="sub-label">
+            Debounced onStoreDocument Projection (seq #{docProjection.seq} ·{" "}
+            {docProjection.charCount} chars · {docProjection.mapKeysCount} map keys ·{" "}
+            {docProjection.arrayLength} list items)
+          </span>
+          <pre className="code-preview">
+            {docProjection.plainTextPreview || "(empty text projection)"}
+          </pre>
+        </div>
+      )}
 
       <div className="action-row">
         <button

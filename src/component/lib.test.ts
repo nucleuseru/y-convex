@@ -424,3 +424,151 @@ describe("y-convex version history module", () => {
     expect(await t.query(api.versions.listVersions, { docId: "doc-ver" })).toHaveLength(1);
   });
 });
+
+describe("y-convex v2 seeding, large push, and debounced store scheduling", () => {
+  it("atomically seeds empty documents via seedIfEmpty without double-seeding", async () => {
+    const t = convexTest(schema, modules);
+
+    const seedDocA = new Y.Doc();
+    seedDocA.getText("content").insert(0, "initial template A");
+    const first = await t.mutation(api.lib.seedIfEmpty, {
+      docId: "seed-doc",
+      update: toArrayBuffer(Y.encodeStateAsUpdate(seedDocA)),
+    });
+    expect(first).toEqual({ seeded: true, seq: 1, snapshotGeneration: 0 });
+
+    // Second concurrent/duplicate seed is a no-op
+    const seedDocB = new Y.Doc();
+    seedDocB.getText("content").insert(0, "duplicate template B");
+    const second = await t.mutation(api.lib.seedIfEmpty, {
+      docId: "seed-doc",
+      update: toArrayBuffer(Y.encodeStateAsUpdate(seedDocB)),
+    });
+    expect(second).toEqual({ seeded: false, seq: 1, snapshotGeneration: 0 });
+
+    const state = await t.action(api.lib.getDocState, { docId: "seed-doc", format: "v1" });
+    const replica = new Y.Doc();
+    Y.applyUpdate(replica, new Uint8Array(state.state));
+    expect(replica.getText("content").toString()).toBe("initial template A");
+  });
+
+  it("commits large updates via pushLarge and pushLargeFromChunks and cleans up temp blobs", async () => {
+    const t = convexTest(schema, modules);
+
+    // Seed an initial small update
+    const doc = new Y.Doc();
+    doc.getText("content").insert(0, "prefix:");
+    await t.mutation(api.lib.push, {
+      docId: "large-doc",
+      update: toArrayBuffer(Y.encodeStateAsUpdate(doc)),
+    });
+
+    // Build a large V2 update and store it in component storage
+    const bigEditDoc = new Y.Doc();
+    Y.applyUpdate(bigEditDoc, Y.encodeStateAsUpdate(doc));
+    const beforeSv = Y.encodeStateVector(bigEditDoc);
+    bigEditDoc.getText("content").insert(7, "A".repeat(4096));
+    const diffV2 = Y.convertUpdateFormatV1ToV2(Y.encodeStateAsUpdate(bigEditDoc, beforeSv));
+
+    const storageId = await t.run(async (ctx) => {
+      return await ctx.storage.store(new Blob([toArrayBuffer(diffV2)]));
+    });
+
+    const uploadUrl = await t.mutation(api.lib.generateUploadUrl, {});
+    expect(uploadUrl).toContain("http");
+
+    const res = await t.action(api.lib.pushLarge, {
+      docId: "large-doc",
+      storageId,
+      encoding: "v2",
+    });
+    expect(res).toEqual({ seq: 2, snapshotGeneration: 1, inserted: true });
+
+    // Temp upload blob was deleted in finally
+    const leftover = await t.run(async (ctx) => ctx.storage.get(storageId));
+    expect(leftover).toBeNull();
+
+    // Old client at generation 0 sees needsResync: true
+    const stalePull = await t.query(api.lib.pull, {
+      docId: "large-doc",
+      afterSeq: 1,
+      snapshotGeneration: 0,
+    });
+    expect(stalePull.needsResync).toBe(true);
+
+    // Verify full merged state via getDocState
+    const hydrated = new Y.Doc();
+    const docState = await t.action(api.lib.getDocState, { docId: "large-doc", format: "v2" });
+    Y.applyUpdateV2(hydrated, new Uint8Array(docState.state));
+    expect(hydrated.getText("content").toString()).toBe(`prefix:${"A".repeat(4096)}`);
+
+    // Also test pushLargeFromChunks with 2 chunks and size rejection
+    const chunkEditDoc = new Y.Doc();
+    Y.applyUpdateV2(chunkEditDoc, new Uint8Array(docState.state));
+    const sv2 = Y.encodeStateVector(chunkEditDoc);
+    chunkEditDoc.getText("content").insert(chunkEditDoc.getText("content").length, ":suffix");
+    const diff2V2 = Y.convertUpdateFormatV1ToV2(Y.encodeStateAsUpdate(chunkEditDoc, sv2));
+    const mid = Math.ceil(diff2V2.byteLength / 2);
+
+    const chunk1 = await t.action(api.lib.stageUploadChunk, {
+      chunk: toArrayBuffer(diff2V2.subarray(0, mid)),
+    });
+    const chunk2 = await t.action(api.lib.stageUploadChunk, {
+      chunk: toArrayBuffer(diff2V2.subarray(mid)),
+    });
+
+    const chunkedRes = await t.action(api.lib.pushLargeFromChunks, {
+      docId: "large-doc",
+      chunkFileIds: [chunk1, chunk2],
+      encoding: "v2",
+    });
+    expect(chunkedRes).toEqual({ seq: 3, snapshotGeneration: 2, inserted: true });
+
+    const finalState = await t.action(api.lib.getDocState, { docId: "large-doc", format: "v2" });
+    const finalDoc = new Y.Doc();
+    Y.applyUpdateV2(finalDoc, new Uint8Array(finalState.state));
+    expect(finalDoc.getText("content").toString()).toBe(`prefix:${"A".repeat(4096)}:suffix`);
+
+    // Oversized pushLarge rejects and still deletes temp storage blob
+    const rejectedStorageId = await t.run(async (ctx) => {
+      return await ctx.storage.store(new Blob([toArrayBuffer(diffV2)]));
+    });
+    await expect(
+      t.action(api.lib.pushLarge, {
+        docId: "large-doc",
+        storageId: rejectedStorageId,
+        encoding: "v2",
+        maxLargeUpdateBytes: 128,
+      }),
+    ).rejects.toThrow(/exceeds maximum allowed/);
+    expect(await t.run(async (ctx) => ctx.storage.get(rejectedStorageId))).toBeNull();
+  });
+
+  it("cancels pending storeJobId cleanly when deleteDoc is called", async () => {
+    vi.useFakeTimers();
+    const t = convexTest(schema, modules);
+
+    const doc = new Y.Doc();
+    doc.getText("content").insert(0, "ephemeral");
+    await t.mutation(api.lib.push, {
+      docId: "cancel-store-doc",
+      update: toArrayBuffer(Y.encodeStateAsUpdate(doc)),
+      onStoreDocument: {
+        handle: "function://app/noop",
+        debounceMs: 5_000,
+        maxWaitMs: 10_000,
+      },
+    });
+
+    const beforeDelete = await t.run(async (ctx) =>
+      ctx.db
+        .query("documents")
+        .withIndex("by_doc_id", (q) => q.eq("docId", "cancel-store-doc"))
+        .unique(),
+    );
+    expect(beforeDelete?.storeJobId).toBeDefined();
+
+    await t.mutation(api.lib.deleteDoc, { docId: "cancel-store-doc" });
+    expect(await t.query(api.lib.getDocMeta, { docId: "cancel-store-doc" })).toBeNull();
+  });
+});

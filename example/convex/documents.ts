@@ -1,8 +1,15 @@
 import { v } from "convex/values";
 import { YConvex } from "y-convex";
 
-import { components } from "./_generated/api";
-import { action, internalMutation, internalQuery, mutation, query } from "./_generated/server";
+import { components, internal } from "./_generated/api";
+import {
+  action,
+  internalAction,
+  internalMutation,
+  internalQuery,
+  mutation,
+  query,
+} from "./_generated/server";
 
 export const EXAMPLE_COMPACTION_THRESHOLD = 25;
 
@@ -54,11 +61,96 @@ export const getDocSettingsInternal = internalQuery({
   },
 });
 
+export const getDocProjection = query({
+  args: { docId: v.string() },
+  handler: async (ctx, args) => {
+    return await ctx.db
+      .query("docProjections")
+      .withIndex("by_doc_id", (q) => q.eq("docId", args.docId))
+      .unique();
+  },
+});
+
+export const upsertDocProjection = internalMutation({
+  args: {
+    docId: v.string(),
+    plainTextPreview: v.string(),
+    wordCount: v.number(),
+    charCount: v.number(),
+    mapKeysCount: v.number(),
+    arrayLength: v.number(),
+    seq: v.number(),
+    snapshotGeneration: v.number(),
+  },
+  handler: async (ctx, args) => {
+    const existing = await ctx.db
+      .query("docProjections")
+      .withIndex("by_doc_id", (q) => q.eq("docId", args.docId))
+      .unique();
+    const now = Date.now();
+    if (existing) {
+      await ctx.db.patch(existing._id, {
+        plainTextPreview: args.plainTextPreview,
+        wordCount: args.wordCount,
+        charCount: args.charCount,
+        mapKeysCount: args.mapKeysCount,
+        arrayLength: args.arrayLength,
+        seq: args.seq,
+        snapshotGeneration: args.snapshotGeneration,
+        projectionCount: existing.projectionCount + 1,
+        projectedAt: now,
+      });
+    } else {
+      await ctx.db.insert("docProjections", {
+        docId: args.docId,
+        plainTextPreview: args.plainTextPreview,
+        wordCount: args.wordCount,
+        charCount: args.charCount,
+        mapKeysCount: args.mapKeysCount,
+        arrayLength: args.arrayLength,
+        seq: args.seq,
+        snapshotGeneration: args.snapshotGeneration,
+        projectionCount: 1,
+        projectedAt: now,
+      });
+    }
+  },
+});
+
+export const projectDocument = internalAction({
+  args: {
+    docId: v.string(),
+    seq: v.number(),
+    snapshotGeneration: v.number(),
+  },
+  handler: async (ctx, args) => {
+    const doc = await yconvex.getDoc(ctx, args.docId);
+    const fullText = doc.getText("content").toString();
+    const trimmed = fullText.trim();
+    const wordCount = trimmed.length === 0 ? 0 : trimmed.split(/\s+/).length;
+    const mapKeysCount = doc.getMap("settings").size;
+    const arrayLength = doc.getArray("list").length;
+    doc.destroy();
+
+    await ctx.runMutation(internal.documents.upsertDocProjection, {
+      docId: args.docId,
+      plainTextPreview: fullText.slice(0, 140),
+      wordCount,
+      charCount: fullText.length,
+      mapKeysCount,
+      arrayLength,
+      seq: args.seq,
+      snapshotGeneration: args.snapshotGeneration,
+    });
+  },
+});
+
 export const recordUpdateHook = internalMutation({
   args: {
     docId: v.string(),
     byteLength: v.number(),
     seq: v.number(),
+    isLargePush: v.optional(v.boolean()),
   },
   handler: async (ctx, args) => {
     const existing = await ctx.db
@@ -71,6 +163,7 @@ export const recordUpdateHook = internalMutation({
         updateCount: existing.updateCount + 1,
         lastUpdateBytes: args.byteLength,
         lastUpdateSeq: args.seq,
+        lastPushWasLarge: args.isLargePush ?? false,
         lastUpdatedAt: now,
       });
     } else {
@@ -80,6 +173,7 @@ export const recordUpdateHook = internalMutation({
         updateCount: 1,
         lastUpdateBytes: args.byteLength,
         lastUpdateSeq: args.seq,
+        lastPushWasLarge: args.isLargePush ?? false,
         lastUpdatedAt: now,
       });
     }

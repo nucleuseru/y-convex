@@ -1,7 +1,9 @@
 import {
   actionGeneric,
+  createFunctionHandle,
   mutationGeneric,
   queryGeneric,
+  type FunctionReference,
   type GenericActionCtx,
   type GenericDataModel,
   type GenericMutationCtx,
@@ -13,6 +15,9 @@ import * as Y from "yjs";
 import type { ComponentApi } from "../component/_generated/component";
 
 const encodingValidator = v.union(v.literal("v1"), v.literal("v2"));
+const DEFAULT_MAX_UPDATE_BYTES = 512 * 1024;
+const DEFAULT_MAX_LARGE_UPDATE_BYTES = 16 * 1024 * 1024;
+const STAGE_CHUNK_BYTES = 512 * 1024;
 
 type AnyQueryCtx = GenericQueryCtx<GenericDataModel>;
 type AnyMutationCtx = GenericMutationCtx<GenericDataModel>;
@@ -29,6 +34,28 @@ function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
   return copy.buffer;
 }
 
+function hasUpdateContentV1(update: Uint8Array): boolean {
+  if (update.byteLength === 0) return false;
+  const decoded = Y.decodeUpdate(update);
+  if (decoded.structs.length > 0) return true;
+  for (const items of decoded.ds.clients.values()) {
+    if (items.length > 0) return true;
+  }
+  return false;
+}
+
+export type StoreDocumentPayload = {
+  docId: string;
+  seq: number;
+  snapshotGeneration: number;
+};
+
+export type StoreDocumentReference = FunctionReference<
+  "action" | "mutation",
+  "internal" | "public",
+  StoreDocumentPayload
+>;
+
 export interface ExposeApiOptions {
   /**
    * Unified authorization guard called for both read and write operations.
@@ -41,30 +68,102 @@ export interface ExposeApiOptions {
    */
   checkRead?: (ctx: AnyQueryCtx | AnyActionCtx, docId: string) => Promise<void> | void;
   /**
-   * Called before write operations (`push`, `pushAwareness`, `removeAwareness`, `saveVersion`, `restoreVersion`, `deleteVersion`).
+   * Called before write operations (`push`, `generateUploadUrl`, `pushLarge`, `pushAwareness`,
+   * `removeAwareness`, `saveVersion`, `restoreVersion`, `deleteVersion`).
    * Throw an error to deny write access (for example, to enforce read-only permissions).
    */
   checkWrite?: (ctx: AnyMutationCtx | AnyActionCtx, docId: string) => Promise<void> | void;
   /**
-   * Hook invoked after a non-empty Yjs update is persisted via `push`.
+   * Called during `init` only when a document does not yet exist.
+   * Mutate `doc` directly to seed initial content; persisted atomically so concurrent
+   * first-load callers never double-seed. Does not trigger `onUpdate` or `onStoreDocument`.
+   */
+  onLoadDocument?: (
+    ctx: AnyActionCtx,
+    info: {
+      docId: string;
+      doc: Y.Doc;
+    },
+  ) => Promise<void> | void;
+  /**
+   * Pre-commit validator invoked before persisting updates in `push` and `pushLarge`.
+   * Throw an error to reject the write.
+   */
+  beforeUpdate?: (
+    ctx: AnyMutationCtx | AnyActionCtx,
+    info: {
+      docId: string;
+      update: Uint8Array;
+      encoding: "v1" | "v2";
+      isLargePush: boolean;
+    },
+  ) => Promise<void> | void;
+  /**
+   * Hook invoked after a non-empty Yjs update is persisted via `push` or `pushLarge`.
    */
   onUpdate?: (
-    ctx: AnyMutationCtx,
+    ctx: AnyMutationCtx | AnyActionCtx,
     info: {
       docId: string;
       update: Uint8Array;
       seq: number;
       snapshotGeneration: number;
+      isLargePush: boolean;
     },
   ) => Promise<void> | void;
-  /** Maximum accepted update size in bytes (default: 512 KiB). */
+  /**
+   * Internal action or mutation invoked on a debounced schedule after writes settle
+   * (`push`, `pushLarge`, `restoreVersion`) so apps can project Yjs docs to Convex tables.
+   */
+  onStoreDocument?: StoreDocumentReference;
+  /** Trailing debounce delay for `onStoreDocument` in ms (default: 2_000). */
+  onStoreDocumentDebounceMs?: number;
+  /** Maximum wait cap for `onStoreDocument` under continuous edits in ms (default: 10_000). */
+  onStoreDocumentMaxWaitMs?: number;
+  /** Maximum accepted inline update size in bytes (default: 512 KiB). */
   maxUpdateBytes?: number;
+  /** Maximum accepted storage-backed large update size in bytes (default: 16 MiB). */
+  maxLargeUpdateBytes?: number;
   /** Incremental update count threshold for automatic compaction (default: 100). */
   compactionThreshold?: number;
   /** Byte threshold above which `init` returns a storage URL instead of inline bytes (default: 512 KiB). */
   inlineThresholdBytes?: number;
   /** Awareness TTL in milliseconds before automatic expiration cleanup (default: 30_000). */
   awarenessTtlMs?: number;
+}
+
+async function buildStoreScheduleArg(options: ExposeApiOptions | undefined): Promise<
+  | {
+      handle: string;
+      debounceMs?: number;
+      maxWaitMs?: number;
+    }
+  | undefined
+> {
+  if (!options?.onStoreDocument) return undefined;
+  const handle = await createFunctionHandle(options.onStoreDocument);
+  return {
+    handle,
+    debounceMs: options.onStoreDocumentDebounceMs,
+    maxWaitMs: options.onStoreDocumentMaxWaitMs,
+  };
+}
+
+async function stageBytesInChunks(
+  ctx: Pick<RunActionCtx, "runAction">,
+  component: ComponentApi,
+  bytes: Uint8Array,
+): Promise<string[]> {
+  const chunkPromises: Array<Promise<string>> = [];
+  for (let offset = 0; offset < bytes.byteLength; offset += STAGE_CHUNK_BYTES) {
+    const slice = bytes.subarray(offset, Math.min(offset + STAGE_CHUNK_BYTES, bytes.byteLength));
+    chunkPromises.push(
+      ctx.runAction(component.lib.stageUploadChunk, {
+        chunk: toArrayBuffer(slice),
+      }),
+    );
+  }
+  return await Promise.all(chunkPromises);
 }
 
 async function assertRead(
@@ -110,6 +209,43 @@ export const exposeApi = (component: ComponentApi, options?: ExposeApiOptions) =
     }),
     handler: async (ctx, args) => {
       await assertRead(options, ctx, args.docId);
+
+      if (options?.onLoadDocument) {
+        const existingMeta = await ctx.runQuery(component.lib.getDocMeta, {
+          docId: args.docId,
+        });
+        if (!existingMeta) {
+          const seedDoc = new Y.Doc();
+          let seedV1: Uint8Array;
+          try {
+            await options.onLoadDocument(ctx, { docId: args.docId, doc: seedDoc });
+            seedV1 = Y.encodeStateAsUpdate(seedDoc);
+          } finally {
+            seedDoc.destroy();
+          }
+
+          if (hasUpdateContentV1(seedV1)) {
+            const maxInline = options.maxUpdateBytes ?? DEFAULT_MAX_UPDATE_BYTES;
+            if (seedV1.byteLength <= maxInline) {
+              await ctx.runMutation(component.lib.seedIfEmpty, {
+                docId: args.docId,
+                update: toArrayBuffer(seedV1),
+                maxUpdateBytes: maxInline,
+              });
+            } else {
+              const seedV2 = Y.convertUpdateFormatV1ToV2(seedV1);
+              const chunkFileIds = await stageBytesInChunks(ctx, component, seedV2);
+              await ctx.runAction(component.lib.seedLargeIfEmptyFromChunks, {
+                docId: args.docId,
+                chunkFileIds,
+                encoding: "v2",
+                maxLargeUpdateBytes: options.maxLargeUpdateBytes,
+              });
+            }
+          }
+        }
+      }
+
       return await ctx.runAction(component.lib.init, {
         docId: args.docId,
         stateVector: args.stateVector,
@@ -123,6 +259,7 @@ export const exposeApi = (component: ComponentApi, options?: ExposeApiOptions) =
     args: {
       docId: v.string(),
       update: v.bytes(),
+      encoding: v.optional(encodingValidator),
     },
     returns: v.object({
       seq: v.number(),
@@ -131,21 +268,112 @@ export const exposeApi = (component: ComponentApi, options?: ExposeApiOptions) =
     }),
     handler: async (ctx, args) => {
       await assertWrite(options, ctx, args.docId);
+      const updateBytes = new Uint8Array(args.update);
+      const encoding = args.encoding ?? "v1";
+
+      if (options?.beforeUpdate) {
+        await options.beforeUpdate(ctx, {
+          docId: args.docId,
+          update: updateBytes,
+          encoding,
+          isLargePush: false,
+        });
+      }
+
+      const onStoreDocument = await buildStoreScheduleArg(options);
       const result = await ctx.runMutation(component.lib.push, {
         docId: args.docId,
         update: args.update,
+        encoding,
         maxUpdateBytes: options?.maxUpdateBytes,
         compactionThreshold: options?.compactionThreshold,
+        onStoreDocument,
       });
       if (result.inserted && options?.onUpdate) {
         await options.onUpdate(ctx, {
           docId: args.docId,
-          update: new Uint8Array(args.update),
+          update: updateBytes,
           seq: result.seq,
           snapshotGeneration: result.snapshotGeneration,
+          isLargePush: false,
         });
       }
       return result;
+    },
+  });
+
+  const generateUploadUrl = mutationGeneric({
+    args: {
+      docId: v.string(),
+    },
+    returns: v.string(),
+    handler: async (ctx, args) => {
+      await assertWrite(options, ctx, args.docId);
+      return await ctx.storage.generateUploadUrl();
+    },
+  });
+
+  const pushLarge = actionGeneric({
+    args: {
+      docId: v.string(),
+      storageId: v.id("_storage"),
+      encoding: v.optional(encodingValidator),
+    },
+    returns: v.object({
+      seq: v.number(),
+      snapshotGeneration: v.number(),
+      inserted: v.boolean(),
+    }),
+    handler: async (ctx, args) => {
+      await assertWrite(options, ctx, args.docId);
+      try {
+        const blob = await ctx.storage.get(args.storageId);
+        if (!blob) {
+          throw new Error(`Uploaded update blob not found: ${args.storageId}`);
+        }
+        const maxLarge = options?.maxLargeUpdateBytes ?? DEFAULT_MAX_LARGE_UPDATE_BYTES;
+        if (blob.size > maxLarge) {
+          throw new Error(
+            `Large update size (${blob.size} bytes) exceeds maximum allowed (${maxLarge} bytes)`,
+          );
+        }
+
+        const updateBytes = new Uint8Array(await blob.arrayBuffer());
+        const encoding = args.encoding ?? "v2";
+
+        if (options?.beforeUpdate) {
+          await options.beforeUpdate(ctx, {
+            docId: args.docId,
+            update: updateBytes,
+            encoding,
+            isLargePush: true,
+          });
+        }
+
+        const chunkFileIds = await stageBytesInChunks(ctx, component, updateBytes);
+        const onStoreDocument = await buildStoreScheduleArg(options);
+        const result = await ctx.runAction(component.lib.pushLargeFromChunks, {
+          docId: args.docId,
+          chunkFileIds,
+          encoding,
+          maxLargeUpdateBytes: maxLarge,
+          onStoreDocument,
+        });
+
+        if (result.inserted && options?.onUpdate) {
+          await options.onUpdate(ctx, {
+            docId: args.docId,
+            update: updateBytes,
+            seq: result.seq,
+            snapshotGeneration: result.snapshotGeneration,
+            isLargePush: true,
+          });
+        }
+
+        return result;
+      } finally {
+        await ctx.storage.delete(args.storageId).catch(() => undefined);
+      }
     },
   });
 
@@ -296,7 +524,11 @@ export const exposeApi = (component: ComponentApi, options?: ExposeApiOptions) =
     }),
     handler: async (ctx, args) => {
       await assertWrite(options, ctx, args.docId);
-      return await ctx.runAction(component.versions.restoreVersion, args);
+      const onStoreDocument = await buildStoreScheduleArg(options);
+      return await ctx.runAction(component.versions.restoreVersion, {
+        ...args,
+        onStoreDocument,
+      });
     },
   });
 
@@ -315,6 +547,8 @@ export const exposeApi = (component: ComponentApi, options?: ExposeApiOptions) =
   return {
     init,
     push,
+    generateUploadUrl,
+    pushLarge,
     pull,
     pushAwareness,
     pullAwareness,

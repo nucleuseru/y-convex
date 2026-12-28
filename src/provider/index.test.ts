@@ -1,6 +1,7 @@
 import { convexTest } from "convex-test";
 import {
   getFunctionName,
+  makeFunctionReference,
   type FunctionArgs,
   type FunctionReference,
   type FunctionReturnType,
@@ -378,5 +379,184 @@ describe("ConvexProvider", () => {
     expect(doc.getText("content").toString()).toBe("offloaded large payload");
 
     provider.destroy();
+  });
+
+  it("exposes whenSynced, waitForSync(signal), unsyncedChanges, and compatibility aliases", async () => {
+    const t = convexTest(schema, modules);
+    const { client } = createReactiveTestClient(t);
+
+    const doc = new Y.Doc();
+    const provider = new ConvexProvider(client, componentSyncApi, "ergonomics-doc", doc, {
+      connect: false,
+      batchIntervalMs: 40,
+      disableBc: true,
+      awareness: false,
+    });
+
+    // Compatibility aliases
+    expect(provider.document).toBe(doc);
+    expect(provider.isSynced).toBe(false);
+
+    // waitForSync rejects on AbortSignal
+    const controller = new AbortController();
+    const abortedWait = provider.waitForSync(controller.signal);
+    controller.abort(new Error("cancelled"));
+    await expect(abortedWait).rejects.toThrow("cancelled");
+
+    // Track unsyncedChanges events across local edits and flush
+    const unsyncedEvents: Array<{ count: number; hasUnsyncedChanges: boolean }> = [];
+    provider.on("unsyncedChanges", (e) => unsyncedEvents.push(e));
+
+    doc.getText("content").insert(0, "draft ");
+    doc.getText("content").insert(6, "text");
+    expect(provider.unsyncedChanges).toBe(2);
+    expect(provider.hasUnsyncedChanges).toBe(true);
+
+    const initialWhenSynced = provider.whenSynced;
+    const activeWait = provider.waitForSync();
+    provider.connect();
+    await initialWhenSynced;
+    await activeWait;
+
+    expect(provider.isSynced).toBe(true);
+    await provider.flush();
+    expect(provider.unsyncedChanges).toBe(0);
+    expect(provider.hasUnsyncedChanges).toBe(false);
+    expect(unsyncedEvents[unsyncedEvents.length - 1]).toEqual({
+      count: 0,
+      hasUnsyncedChanges: false,
+    });
+
+    // Disconnect resets whenSynced to a fresh pending promise
+    provider.disconnect();
+    const afterDisconnectWhenSynced = provider.whenSynced;
+    expect(afterDisconnectWhenSynced).not.toBe(initialWhenSynced);
+
+    // waitForSync rejects on destroy(), while whenSynced stays pending (no unhandled rejection)
+    const destroyedWait = provider.waitForSync();
+    provider.destroy();
+    await expect(destroyedWait).rejects.toThrow(/destroyed before sync/);
+  });
+
+  it("uses adaptive V2 wire encoding and offloads oversized pushes via generateUploadUrl + pushLarge", async () => {
+    const t = convexTest(schema, modules);
+    const { client, notifyAll } = createReactiveTestClient(t);
+
+    const pushEncodings: Array<string | undefined> = [];
+    const uploadedStorage = new Map<string, ArrayBuffer>();
+    let uploadCounter = 0;
+
+    const generateUploadUrlRef = makeFunctionReference<"mutation", { docId: string }, string>(
+      "lib:generateUploadUrl",
+    );
+
+    const largeSyncApi: YConvexSyncApi = {
+      ...componentSyncApi,
+      generateUploadUrl: generateUploadUrlRef,
+      pushLarge: api.lib.pushLarge,
+    };
+
+    const runMutationMock = async (
+      fn: FunctionReference<"mutation">,
+      args: Record<string, unknown>,
+    ): Promise<unknown> => {
+      const fnName = getFunctionName(fn);
+      if (fnName === "lib:push") {
+        const encoding = typeof args.encoding === "string" ? args.encoding : undefined;
+        pushEncodings.push(encoding);
+        return await client.mutation(fn, args);
+      }
+      if (fnName === "lib:generateUploadUrl") {
+        return "https://storage.local/upload";
+      }
+      return await client.mutation(fn, args);
+    };
+
+    const runActionMock = async (
+      fn: FunctionReference<"action">,
+      args: Record<string, unknown>,
+    ): Promise<unknown> => {
+      const fnName = getFunctionName(fn);
+      if (fnName === "lib:pushLarge") {
+        const docId = String(args.docId);
+        const storageId = String(args.storageId);
+        const encoding = args.encoding === "v1" || args.encoding === "v2" ? args.encoding : "v2";
+        const bytes = uploadedStorage.get(storageId);
+        if (!bytes) throw new Error("Missing uploaded mock blob");
+        const realStorageId = await t.run(async (ctx) => {
+          return await ctx.storage.store(new Blob([bytes]));
+        });
+        const res = await t.action(api.lib.pushLarge, {
+          docId,
+          storageId: realStorageId,
+          encoding,
+        });
+        await notifyAll();
+        return res;
+      }
+      return await client.action(fn, args);
+    };
+
+    const wrappedClient: ConvexBrowserLikeClient = {
+      ...client,
+      // oxlint-disable-next-line typescript/no-unsafe-type-assertion, typescript/no-unnecessary-type-assertion
+      mutation: runMutationMock as ConvexBrowserLikeClient["mutation"],
+      // oxlint-disable-next-line typescript/no-unsafe-type-assertion, typescript/no-unnecessary-type-assertion
+      action: runActionMock as ConvexBrowserLikeClient["action"],
+    };
+
+    const mockFetch: typeof globalThis.fetch = vi.fn(async (url, init) => {
+      expect(url).toBe("https://storage.local/upload");
+      const storageId = `mock-storage-${++uploadCounter}`;
+      if (!(init?.body instanceof ArrayBuffer)) {
+        throw new Error("Expected ArrayBuffer upload body");
+      }
+      uploadedStorage.set(storageId, init.body);
+      return new Response(JSON.stringify({ storageId }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    });
+
+    const docA = new Y.Doc();
+    const docB = new Y.Doc();
+
+    const providerA = new ConvexProvider(wrappedClient, largeSyncApi, "adaptive-doc", docA, {
+      batchIntervalMs: 0,
+      disableBc: true,
+      awareness: false,
+      v2EncodeThresholdBytes: 128,
+      maxInlinePushBytes: 1_024,
+      fetch: mockFetch,
+    });
+    const providerB = new ConvexProvider(wrappedClient, largeSyncApi, "adaptive-doc", docB, {
+      batchIntervalMs: 0,
+      disableBc: true,
+      awareness: false,
+    });
+
+    await Promise.all([providerA.whenSynced, providerB.whenSynced]);
+
+    // 1. Small edit (< 128 B) -> inline V1
+    docA.getText("content").insert(0, "hi");
+    await providerA.flush();
+    expect(pushEncodings[0]).toBeUndefined();
+
+    // 2. Medium edit (128..1024 B) -> inline V2
+    docA.getText("content").insert(2, `:${"m".repeat(300)}`);
+    await providerA.flush();
+    expect(pushEncodings[1]).toBe("v2");
+
+    // 3. Large edit (> 1024 B) -> generateUploadUrl + fetch POST + pushLarge
+    docA.getText("content").insert(docA.getText("content").length, `:${"L".repeat(2_000)}`);
+    await providerA.flush();
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+
+    await waitFor(
+      () => docB.getText("content").toString() === `hi:${"m".repeat(300)}:${"L".repeat(2_000)}`,
+    );
+
+    providerA.destroy();
+    providerB.destroy();
   });
 });

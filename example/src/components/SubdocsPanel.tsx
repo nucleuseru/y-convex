@@ -61,10 +61,10 @@ export function SubdocsPanel({ doc, provider, readOnly }: SubdocsPanelProps) {
   };
 
   return (
-    <section className="card glass">
+    <section className="card">
       <div className="card-header">
-        <h2>Nested Subdocuments</h2>
-        <span className="badge">{activeProviderCount} active child providers</span>
+        <h2>Subdocuments</h2>
+        <span className="badge">{activeProviderCount} active</span>
       </div>
 
       <form onSubmit={handleCreate} className="inline-form">
@@ -164,8 +164,8 @@ function SubdocItem({
               Load Subdoc
             </button>
           ) : (
-            <span className={`badge ${synced ? "badge-ok" : ""}`}>
-              {synced ? "Child Synced" : "Syncing..."}
+            <span className={`badge ${synced ? "badge-inverted" : ""}`}>
+              {synced ? "Synced" : "Syncing..."}
             </span>
           )}
           <button onClick={onRemove} disabled={readOnly} className="btn-icon">

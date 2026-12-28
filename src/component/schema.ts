@@ -3,6 +3,12 @@ import { v } from "convex/values";
 
 export const encodingValidator = v.union(v.literal("v1"), v.literal("v2"));
 
+export const storeDocumentOptionsValidator = v.object({
+  handle: v.string(),
+  debounceMs: v.optional(v.number()),
+  maxWaitMs: v.optional(v.number()),
+});
+
 export default defineSchema({
   documents: defineTable({
     docId: v.string(),
@@ -12,6 +18,8 @@ export default defineSchema({
     compactingSince: v.optional(v.number()),
     gcDisabled: v.boolean(),
     updatedAt: v.number(),
+    storeJobId: v.optional(v.id("_scheduled_functions")),
+    storeFirstPendingAt: v.optional(v.number()),
   }).index("by_doc_id", ["docId"]),
 
   updates: defineTable({

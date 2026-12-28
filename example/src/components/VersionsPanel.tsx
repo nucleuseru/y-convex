@@ -170,9 +170,9 @@ export function VersionsPanel({
   };
 
   return (
-    <section className="card glass span-2">
+    <section className="card">
       <div className="card-header">
-        <h2>Version History (V2 Snapshots + Y.Snapshot)</h2>
+        <h2>Versions</h2>
         <span className="badge">{versions?.length ?? 0} saved</span>
       </div>
 

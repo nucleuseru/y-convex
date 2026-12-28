@@ -1,3 +1,4 @@
+import type { FunctionHandle } from "convex/server";
 import { v } from "convex/values";
 import * as Y from "yjs";
 
@@ -11,18 +12,24 @@ import {
   mutation,
   query,
   type ActionCtx,
+  type MutationCtx,
 } from "./_generated/server";
-import { encodingValidator } from "./schema";
+import { encodingValidator, storeDocumentOptionsValidator } from "./schema";
 import {
   DEFAULT_COMPACTION_THRESHOLD,
   DEFAULT_INLINE_UPDATE_THRESHOLD,
+  DEFAULT_MAX_LARGE_UPDATE_BYTES,
   DEFAULT_MAX_UPDATE_BYTES,
+  DEFAULT_STORE_DEBOUNCE_MS,
+  DEFAULT_STORE_MAX_WAIT_MS,
   MAX_PULL_BATCH,
   TEMP_STORAGE_TTL_MS,
+  concatUint8Arrays,
   diffV2ForClientV1,
   encodeStateVectorFromV2,
   getEmptyUpdateV1,
   hasUpdateContent,
+  hasUpdateContentV2,
   isCompactionLockActive,
   isEmptyStateVector,
   mergeSnapshotsAndUpdatesToV2,
@@ -30,6 +37,52 @@ import {
   toArrayBuffer,
   type UpdateEncoding,
 } from "./utils";
+
+type StoreDocumentScheduleOptions = {
+  handle: string;
+  debounceMs?: number;
+  maxWaitMs?: number;
+};
+
+type StoreDocumentFunctionHandle = FunctionHandle<
+  "action" | "mutation",
+  { docId: string; seq: number; snapshotGeneration: number }
+>;
+
+async function scheduleStoreIfConfigured(
+  ctx: MutationCtx,
+  docMetaId: Id<"documents">,
+  docMeta: {
+    docId: string;
+    storeJobId?: Id<"_scheduled_functions">;
+    storeFirstPendingAt?: number;
+  },
+  options: StoreDocumentScheduleOptions | undefined,
+  now: number,
+): Promise<void> {
+  if (!options) return;
+
+  if (docMeta.storeJobId) {
+    await ctx.scheduler.cancel(docMeta.storeJobId).catch(() => undefined);
+  }
+
+  const debounceMs = Math.max(0, options.debounceMs ?? DEFAULT_STORE_DEBOUNCE_MS);
+  const maxWaitMs = Math.max(debounceMs, options.maxWaitMs ?? DEFAULT_STORE_MAX_WAIT_MS);
+  const firstPendingAt = docMeta.storeFirstPendingAt ?? now;
+  const elapsed = Math.max(0, now - firstPendingAt);
+  const remainingMaxWait = Math.max(0, maxWaitMs - elapsed);
+  const delay = Math.min(debounceMs, remainingMaxWait);
+
+  const jobId = await ctx.scheduler.runAfter(delay, internal.lib.executeScheduledStore, {
+    docId: docMeta.docId,
+    handle: options.handle,
+  });
+
+  await ctx.db.patch(docMetaId, {
+    storeJobId: jobId,
+    storeFirstPendingAt: firstPendingAt,
+  });
+}
 
 const docMetaPublicValidator = v.object({
   docId: v.string(),
@@ -165,6 +218,7 @@ export const push = mutation({
     maxUpdateBytes: v.optional(v.number()),
     compactionThreshold: v.optional(v.number()),
     encoding: v.optional(encodingValidator),
+    onStoreDocument: v.optional(storeDocumentOptionsValidator),
   },
   returns: v.object({
     seq: v.number(),
@@ -209,11 +263,13 @@ export const push = mutation({
     let nextPending: number;
     let snapshotGeneration: number;
     let shouldCompact = false;
+    let docMetaId: Id<"documents">;
 
     if (existingDoc) {
       nextSeq = existingDoc.seq + 1;
       nextPending = existingDoc.pendingUpdateCount + 1;
       snapshotGeneration = existingDoc.snapshotGeneration;
+      docMetaId = existingDoc._id;
 
       const lockActive = isCompactionLockActive(existingDoc.compactingSince, now);
       if (nextPending >= threshold && !lockActive) {
@@ -232,7 +288,7 @@ export const push = mutation({
       snapshotGeneration = 0;
       shouldCompact = nextPending >= threshold;
 
-      await ctx.db.insert("documents", {
+      docMetaId = await ctx.db.insert("documents", {
         docId: args.docId,
         seq: nextSeq,
         snapshotGeneration,
@@ -257,11 +313,316 @@ export const push = mutation({
       });
     }
 
+    await scheduleStoreIfConfigured(
+      ctx,
+      docMetaId,
+      {
+        docId: args.docId,
+        storeJobId: existingDoc?.storeJobId,
+        storeFirstPendingAt: existingDoc?.storeFirstPendingAt,
+      },
+      args.onStoreDocument,
+      now,
+    );
+
     return {
       seq: nextSeq,
       snapshotGeneration,
       inserted: true,
     };
+  },
+});
+
+/**
+ * Atomically seeds a document ONLY if it does not yet exist.
+ * Concurrent first-load callers never double-seed.
+ */
+export const seedIfEmpty = mutation({
+  args: {
+    docId: v.string(),
+    update: v.bytes(),
+    encoding: v.optional(encodingValidator),
+    maxUpdateBytes: v.optional(v.number()),
+  },
+  returns: v.object({
+    seeded: v.boolean(),
+    seq: v.number(),
+    snapshotGeneration: v.number(),
+  }),
+  handler: async (ctx, args) => {
+    const existingDoc = await ctx.db
+      .query("documents")
+      .withIndex("by_doc_id", (q) => q.eq("docId", args.docId))
+      .unique();
+
+    if (existingDoc) {
+      return {
+        seeded: false,
+        seq: existingDoc.seq,
+        snapshotGeneration: existingDoc.snapshotGeneration,
+      };
+    }
+
+    const maxBytes = args.maxUpdateBytes ?? DEFAULT_MAX_UPDATE_BYTES;
+    let v1Bytes: Uint8Array = new Uint8Array(args.update);
+    if (args.encoding === "v2") {
+      v1Bytes = Y.convertUpdateFormatV2ToV1(v1Bytes);
+    }
+
+    if (v1Bytes.byteLength > maxBytes) {
+      throw new Error(
+        `Seed update size (${v1Bytes.byteLength} bytes) exceeds maximum allowed (${maxBytes} bytes)`,
+      );
+    }
+
+    if (!hasUpdateContent(v1Bytes)) {
+      return { seeded: false, seq: 0, snapshotGeneration: 0 };
+    }
+
+    const now = Date.now();
+    await ctx.db.insert("documents", {
+      docId: args.docId,
+      seq: 1,
+      snapshotGeneration: 0,
+      pendingUpdateCount: 1,
+      gcDisabled: false,
+      updatedAt: now,
+    });
+    await ctx.db.insert("updates", {
+      docId: args.docId,
+      seq: 1,
+      update: toArrayBuffer(v1Bytes),
+    });
+
+    return { seeded: true, seq: 1, snapshotGeneration: 0 };
+  },
+});
+
+export const generateUploadUrl = mutation({
+  args: {},
+  returns: v.string(),
+  handler: async (ctx) => {
+    return await ctx.storage.generateUploadUrl();
+  },
+});
+
+export const stageUploadChunk = action({
+  args: {
+    chunk: v.bytes(),
+  },
+  returns: v.id("_storage"),
+  handler: async (ctx, args) => {
+    return await ctx.storage.store(new Blob([args.chunk]));
+  },
+});
+
+async function commitLargeUpdateBytes(
+  ctx: ActionCtx,
+  args: {
+    docId: string;
+    bytes: Uint8Array;
+    encoding: UpdateEncoding;
+    maxLargeUpdateBytes?: number;
+    onStoreDocument?: StoreDocumentScheduleOptions;
+  },
+): Promise<{ seq: number; snapshotGeneration: number; inserted: boolean }> {
+  const maxBytes = args.maxLargeUpdateBytes ?? DEFAULT_MAX_LARGE_UPDATE_BYTES;
+  if (args.bytes.byteLength > maxBytes) {
+    throw new Error(
+      `Large update size (${args.bytes.byteLength} bytes) exceeds maximum allowed (${maxBytes} bytes)`,
+    );
+  }
+
+  const incomingV2 = args.encoding === "v2" ? args.bytes : Y.convertUpdateFormatV1ToV2(args.bytes);
+
+  if (!hasUpdateContentV2(incomingV2)) {
+    const existing: {
+      docMeta: Doc<"documents"> | null;
+    } = await ctx.runQuery(internal.lib.getData, { docId: args.docId });
+    return {
+      seq: existing.docMeta?.seq ?? 0,
+      snapshotGeneration: existing.docMeta?.snapshotGeneration ?? 0,
+      inserted: false,
+    };
+  }
+
+  const { mergedV2, updates, snapshots } = await loadDocStateV2(ctx, args.docId);
+  const nextMergedV2 = Y.mergeUpdatesV2([mergedV2, incomingV2]);
+  const snapshotFileId = await ctx.storage.store(new Blob([toArrayBuffer(nextMergedV2)]));
+
+  try {
+    const committed: { seq: number; snapshotGeneration: number } = await ctx.runMutation(
+      internal.lib.commitLargeSnapshot,
+      {
+        docId: args.docId,
+        fileId: snapshotFileId,
+        replacedUpdateIds: updates.map((u) => u._id),
+        replacedSnapshotIds: snapshots.map((s) => s._id),
+        onStoreDocument: args.onStoreDocument,
+      },
+    );
+    return {
+      seq: committed.seq,
+      snapshotGeneration: committed.snapshotGeneration,
+      inserted: true,
+    };
+  } catch (error) {
+    await ctx.storage.delete(snapshotFileId).catch(() => undefined);
+    throw error;
+  }
+}
+
+export const pushLarge = action({
+  args: {
+    docId: v.string(),
+    storageId: v.id("_storage"),
+    encoding: v.optional(encodingValidator),
+    maxLargeUpdateBytes: v.optional(v.number()),
+    onStoreDocument: v.optional(storeDocumentOptionsValidator),
+  },
+  returns: v.object({
+    seq: v.number(),
+    snapshotGeneration: v.number(),
+    inserted: v.boolean(),
+  }),
+  handler: async (
+    ctx,
+    args,
+  ): Promise<{ seq: number; snapshotGeneration: number; inserted: boolean }> => {
+    try {
+      const blob = await ctx.storage.get(args.storageId);
+      if (!blob) {
+        throw new Error(`Uploaded update blob not found: ${args.storageId}`);
+      }
+      const maxBytes = args.maxLargeUpdateBytes ?? DEFAULT_MAX_LARGE_UPDATE_BYTES;
+      if (blob.size > maxBytes) {
+        throw new Error(
+          `Large update size (${blob.size} bytes) exceeds maximum allowed (${maxBytes} bytes)`,
+        );
+      }
+      const bytes = new Uint8Array(await blob.arrayBuffer());
+      return await commitLargeUpdateBytes(ctx, {
+        docId: args.docId,
+        bytes,
+        encoding: args.encoding ?? "v2",
+        maxLargeUpdateBytes: maxBytes,
+        onStoreDocument: args.onStoreDocument,
+      });
+    } finally {
+      await ctx.storage.delete(args.storageId).catch(() => undefined);
+    }
+  },
+});
+
+export const pushLargeFromChunks = action({
+  args: {
+    docId: v.string(),
+    chunkFileIds: v.array(v.id("_storage")),
+    encoding: v.optional(encodingValidator),
+    maxLargeUpdateBytes: v.optional(v.number()),
+    onStoreDocument: v.optional(storeDocumentOptionsValidator),
+  },
+  returns: v.object({
+    seq: v.number(),
+    snapshotGeneration: v.number(),
+    inserted: v.boolean(),
+  }),
+  handler: async (
+    ctx,
+    args,
+  ): Promise<{ seq: number; snapshotGeneration: number; inserted: boolean }> => {
+    try {
+      const maxBytes = args.maxLargeUpdateBytes ?? DEFAULT_MAX_LARGE_UPDATE_BYTES;
+      const chunks: Uint8Array[] = [];
+      let totalSize = 0;
+
+      for (const fileId of args.chunkFileIds) {
+        const blob = await ctx.storage.get(fileId);
+        if (!blob) {
+          throw new Error(`Uploaded chunk blob not found: ${fileId}`);
+        }
+        totalSize += blob.size;
+        if (totalSize > maxBytes) {
+          throw new Error(
+            `Large update size (${totalSize} bytes) exceeds maximum allowed (${maxBytes} bytes)`,
+          );
+        }
+        chunks.push(new Uint8Array(await blob.arrayBuffer()));
+      }
+
+      const bytes = concatUint8Arrays(chunks);
+      return await commitLargeUpdateBytes(ctx, {
+        docId: args.docId,
+        bytes,
+        encoding: args.encoding ?? "v2",
+        maxLargeUpdateBytes: maxBytes,
+        onStoreDocument: args.onStoreDocument,
+      });
+    } finally {
+      await Promise.all(
+        args.chunkFileIds.map((id) => ctx.storage.delete(id).catch(() => undefined)),
+      );
+    }
+  },
+});
+
+export const seedLargeIfEmptyFromChunks = action({
+  args: {
+    docId: v.string(),
+    chunkFileIds: v.array(v.id("_storage")),
+    encoding: v.optional(encodingValidator),
+    maxLargeUpdateBytes: v.optional(v.number()),
+  },
+  returns: v.object({
+    seeded: v.boolean(),
+    seq: v.number(),
+    snapshotGeneration: v.number(),
+  }),
+  handler: async (
+    ctx,
+    args,
+  ): Promise<{ seeded: boolean; seq: number; snapshotGeneration: number }> => {
+    try {
+      const maxBytes = args.maxLargeUpdateBytes ?? DEFAULT_MAX_LARGE_UPDATE_BYTES;
+      const chunks: Uint8Array[] = [];
+      let totalSize = 0;
+      for (const fileId of args.chunkFileIds) {
+        const blob = await ctx.storage.get(fileId);
+        if (!blob) {
+          throw new Error(`Uploaded seed chunk not found: ${fileId}`);
+        }
+        totalSize += blob.size;
+        if (totalSize > maxBytes) {
+          throw new Error(
+            `Seed update size (${totalSize} bytes) exceeds maximum allowed (${maxBytes} bytes)`,
+          );
+        }
+        chunks.push(new Uint8Array(await blob.arrayBuffer()));
+      }
+      const raw = concatUint8Arrays(chunks);
+      const v2Bytes = (args.encoding ?? "v2") === "v2" ? raw : Y.convertUpdateFormatV1ToV2(raw);
+
+      if (!hasUpdateContentV2(v2Bytes)) {
+        return { seeded: false, seq: 0, snapshotGeneration: 0 };
+      }
+
+      const snapshotFileId = await ctx.storage.store(new Blob([toArrayBuffer(v2Bytes)]));
+      try {
+        const result: { seeded: boolean; seq: number; snapshotGeneration: number } =
+          await ctx.runMutation(internal.lib.commitSeedSnapshotIfEmpty, {
+            docId: args.docId,
+            fileId: snapshotFileId,
+          });
+        return result;
+      } catch (error) {
+        await ctx.storage.delete(snapshotFileId).catch(() => undefined);
+        throw error;
+      }
+    } finally {
+      await Promise.all(
+        args.chunkFileIds.map((id) => ctx.storage.delete(id).catch(() => undefined)),
+      );
+    }
   },
 });
 
@@ -486,6 +847,9 @@ export const deleteDoc = mutation({
 
     if (docMeta) {
       tasks.push(ctx.db.delete(docMeta._id));
+      if (docMeta.storeJobId) {
+        tasks.push(ctx.scheduler.cancel(docMeta.storeJobId).catch(() => undefined));
+      }
     }
     for (const row of updates) {
       tasks.push(ctx.db.delete(row._id));
@@ -569,6 +933,8 @@ export const getData = internalQuery({
         compactingSince: v.optional(v.number()),
         gcDisabled: v.boolean(),
         updatedAt: v.number(),
+        storeJobId: v.optional(v.id("_scheduled_functions")),
+        storeFirstPendingAt: v.optional(v.number()),
       }),
     ),
     snapshots: v.array(
@@ -795,6 +1161,7 @@ export const replaceDocWithSnapshot = internalMutation({
     docId: v.string(),
     fileId: v.id("_storage"),
     gcDisabled: v.optional(v.boolean()),
+    onStoreDocument: v.optional(storeDocumentOptionsValidator),
   },
   returns: v.object({
     seq: v.number(),
@@ -835,7 +1202,9 @@ export const replaceDocWithSnapshot = internalMutation({
       upToSeq: nextSeq,
     });
 
+    let docMetaId: Id<"documents">;
     if (existingMeta) {
+      docMetaId = existingMeta._id;
       await ctx.db.patch(existingMeta._id, {
         seq: nextSeq,
         snapshotGeneration: nextGen,
@@ -845,7 +1214,7 @@ export const replaceDocWithSnapshot = internalMutation({
         updatedAt: now,
       });
     } else {
-      await ctx.db.insert("documents", {
+      docMetaId = await ctx.db.insert("documents", {
         docId: args.docId,
         seq: nextSeq,
         snapshotGeneration: nextGen,
@@ -855,7 +1224,183 @@ export const replaceDocWithSnapshot = internalMutation({
       });
     }
 
+    await scheduleStoreIfConfigured(
+      ctx,
+      docMetaId,
+      {
+        docId: args.docId,
+        storeJobId: existingMeta?.storeJobId,
+        storeFirstPendingAt: existingMeta?.storeFirstPendingAt,
+      },
+      args.onStoreDocument,
+      now,
+    );
+
     return { seq: nextSeq, snapshotGeneration: nextGen };
+  },
+});
+
+export const commitLargeSnapshot = internalMutation({
+  args: {
+    docId: v.string(),
+    fileId: v.id("_storage"),
+    replacedUpdateIds: v.array(v.id("updates")),
+    replacedSnapshotIds: v.array(v.id("snapshots")),
+    onStoreDocument: v.optional(storeDocumentOptionsValidator),
+  },
+  returns: v.object({
+    seq: v.number(),
+    snapshotGeneration: v.number(),
+  }),
+  handler: async (ctx, args) => {
+    const existingMeta = await ctx.db
+      .query("documents")
+      .withIndex("by_doc_id", (q) => q.eq("docId", args.docId))
+      .unique();
+
+    const deleteTasks: Array<Promise<unknown>> = [];
+    for (const updateId of args.replacedUpdateIds) {
+      const existing = await ctx.db.get(updateId);
+      if (existing) {
+        deleteTasks.push(ctx.db.delete(updateId));
+      }
+    }
+    for (const snapshotId of args.replacedSnapshotIds) {
+      const existing = await ctx.db.get(snapshotId);
+      if (existing) {
+        deleteTasks.push(ctx.db.delete(snapshotId));
+        deleteTasks.push(ctx.storage.delete(existing.fileId));
+      }
+    }
+    await Promise.all(deleteTasks);
+
+    const remainingUpdates = await ctx.db
+      .query("updates")
+      .withIndex("by_doc_id_and_seq", (q) => q.eq("docId", args.docId))
+      .collect();
+
+    const now = Date.now();
+    const nextSeq = (existingMeta?.seq ?? 0) + 1;
+    const nextGen = (existingMeta?.snapshotGeneration ?? 0) + 1;
+
+    await ctx.db.insert("snapshots", {
+      docId: args.docId,
+      fileId: args.fileId,
+      generation: nextGen,
+      upToSeq: nextSeq,
+    });
+
+    let docMetaId: Id<"documents">;
+    if (existingMeta) {
+      docMetaId = existingMeta._id;
+      await ctx.db.patch(existingMeta._id, {
+        seq: nextSeq,
+        snapshotGeneration: nextGen,
+        pendingUpdateCount: remainingUpdates.length,
+        compactingSince: undefined,
+        updatedAt: now,
+      });
+    } else {
+      docMetaId = await ctx.db.insert("documents", {
+        docId: args.docId,
+        seq: nextSeq,
+        snapshotGeneration: nextGen,
+        pendingUpdateCount: remainingUpdates.length,
+        gcDisabled: false,
+        updatedAt: now,
+      });
+    }
+
+    await scheduleStoreIfConfigured(
+      ctx,
+      docMetaId,
+      {
+        docId: args.docId,
+        storeJobId: existingMeta?.storeJobId,
+        storeFirstPendingAt: existingMeta?.storeFirstPendingAt,
+      },
+      args.onStoreDocument,
+      now,
+    );
+
+    return { seq: nextSeq, snapshotGeneration: nextGen };
+  },
+});
+
+export const commitSeedSnapshotIfEmpty = internalMutation({
+  args: {
+    docId: v.string(),
+    fileId: v.id("_storage"),
+  },
+  returns: v.object({
+    seeded: v.boolean(),
+    seq: v.number(),
+    snapshotGeneration: v.number(),
+  }),
+  handler: async (ctx, args) => {
+    const existingMeta = await ctx.db
+      .query("documents")
+      .withIndex("by_doc_id", (q) => q.eq("docId", args.docId))
+      .unique();
+
+    if (existingMeta) {
+      await ctx.storage.delete(args.fileId).catch(() => undefined);
+      return {
+        seeded: false,
+        seq: existingMeta.seq,
+        snapshotGeneration: existingMeta.snapshotGeneration,
+      };
+    }
+
+    const now = Date.now();
+    await ctx.db.insert("snapshots", {
+      docId: args.docId,
+      fileId: args.fileId,
+      generation: 1,
+      upToSeq: 1,
+    });
+    await ctx.db.insert("documents", {
+      docId: args.docId,
+      seq: 1,
+      snapshotGeneration: 1,
+      pendingUpdateCount: 0,
+      gcDisabled: false,
+      updatedAt: now,
+    });
+
+    return { seeded: true, seq: 1, snapshotGeneration: 1 };
+  },
+});
+
+export const executeScheduledStore = internalMutation({
+  args: {
+    docId: v.string(),
+    handle: v.string(),
+  },
+  returns: v.null(),
+  handler: async (ctx, args) => {
+    const docMeta = await ctx.db
+      .query("documents")
+      .withIndex("by_doc_id", (q) => q.eq("docId", args.docId))
+      .unique();
+
+    if (!docMeta) return null;
+
+    await ctx.db.patch(docMeta._id, {
+      storeJobId: undefined,
+      storeFirstPendingAt: undefined,
+    });
+
+    // The serialized FunctionHandle string was created by `createFunctionHandle` in the host app
+    // oxlint-disable-next-line typescript/no-unsafe-type-assertion
+    const storeHandle = args.handle as StoreDocumentFunctionHandle;
+    await ctx.scheduler.runAfter(0, storeHandle, {
+      docId: docMeta.docId,
+      seq: docMeta.seq,
+      snapshotGeneration: docMeta.snapshotGeneration,
+    });
+
+    return null;
   },
 });
 

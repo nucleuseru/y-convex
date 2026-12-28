@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useRef, useState } from "react";
-import type { AwarenessPeer } from "y-convex/react";
+import { useRef, useState } from "react";
+import { useYDoc, useYMap, useYText, useYUndoManager, type AwarenessPeer } from "y-convex/react";
 import * as Y from "yjs";
 
 import type { CursorRange, UserPresence } from "../types";
@@ -11,7 +11,6 @@ interface RelativePin {
 }
 
 interface SharedTextPanelProps {
-  doc: Y.Doc;
   readOnly: boolean;
   peers: Array<AwarenessPeer<UserPresence>>;
   onCursorChange: (cursor: CursorRange | null) => void;
@@ -43,48 +42,14 @@ function applyMinimalTextDiff(yText: Y.Text, prev: string, next: string) {
   }
 }
 
-export function SharedTextPanel({ doc, readOnly, peers, onCursorChange }: SharedTextPanelProps) {
-  const yText = useMemo(() => doc.getText("content"), [doc]);
-  const yPins = useMemo(() => doc.getMap<RelativePin>("pins"), [doc]);
-  const undoManager = useMemo(() => new Y.UndoManager(yText), [yText]);
+export function SharedTextPanel({ readOnly, peers, onCursorChange }: SharedTextPanelProps) {
+  const doc = useYDoc();
+  const { text, yText } = useYText("content");
+  const { data: pinsMap, set: setPin, delete: deletePin } = useYMap<RelativePin>("pins");
+  const { undoManager, canUndo, canRedo, undo, redo } = useYUndoManager("content");
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
-  const [text, setText] = useState(() => yText.toString());
-  const [pins, setPins] = useState<RelativePin[]>(() => Array.from(yPins.values()));
-  const [undoDepth, setUndoDepth] = useState(0);
-  const [redoDepth, setRedoDepth] = useState(0);
   const [stressRunning, setStressRunning] = useState(false);
-
-  useEffect(() => {
-    const syncText = () => setText(yText.toString());
-    syncText();
-    yText.observe(syncText);
-    return () => yText.unobserve(syncText);
-  }, [yText]);
-
-  useEffect(() => {
-    const syncPins = () => setPins(Array.from(yPins.values()));
-    syncPins();
-    yPins.observe(syncPins);
-    return () => yPins.unobserve(syncPins);
-  }, [yPins]);
-
-  useEffect(() => {
-    const updateStacks = () => {
-      setUndoDepth(undoManager.undoStack.length);
-      setRedoDepth(undoManager.redoStack.length);
-    };
-    updateStacks();
-    undoManager.on("stack-item-added", updateStacks);
-    undoManager.on("stack-item-popped", updateStacks);
-    undoManager.on("stack-cleared", updateStacks);
-    return () => {
-      undoManager.off("stack-item-added", updateStacks);
-      undoManager.off("stack-item-popped", updateStacks);
-      undoManager.off("stack-cleared", updateStacks);
-      undoManager.destroy();
-    };
-  }, [undoManager]);
 
   const handleChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
     if (readOnly) return;
@@ -116,7 +81,7 @@ export function SharedTextPanel({ doc, readOnly, peers, onCursorChange }: Shared
     const rel = Y.createRelativePositionFromTypeIndex(yText, cursorPos);
     const encoded = Array.from(Y.encodeRelativePosition(rel));
     const id = `pin-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-    yPins.set(id, {
+    setPin(id, {
       id,
       label: `Pin @${cursorPos}`,
       relPos: encoded,
@@ -136,6 +101,18 @@ export function SharedTextPanel({ doc, readOnly, peers, onCursorChange }: Shared
     }
   };
 
+  const handleLargePush = () => {
+    if (readOnly) return;
+    const chunk = `\n[LargePush ${new Date().toISOString()}] ${"L".repeat(560_000)}`;
+    yText.insert(yText.length, chunk);
+  };
+
+  const handleTestBeforeUpdate = () => {
+    if (readOnly) return;
+    yText.insert(yText.length, " FORBIDDEN_WORD");
+  };
+
+  const pins = Object.values(pinsMap);
   const resolvedPins = pins.map((pin) => {
     const rel = Y.decodeRelativePosition(new Uint8Array(pin.relPos));
     const abs = Y.createAbsolutePositionFromRelativePosition(rel, doc);
@@ -146,28 +123,26 @@ export function SharedTextPanel({ doc, readOnly, peers, onCursorChange }: Shared
   });
 
   const peerCursors = peers.filter((p) => p.state.cursor != null);
+  const undoDepth = undoManager?.undoStack.length ?? 0;
+  const redoDepth = undoManager?.redoStack.length ?? 0;
 
   return (
-    <section className="card glass span-2">
+    <section className="card">
       <div className="card-header">
-        <h2>Y.Text + UndoManager + RelativePosition</h2>
+        <h2>Y.Text</h2>
         <span className="badge">{text.length} chars</span>
       </div>
 
       <div className="action-row">
         <button
-          onClick={() => undoManager.undo()}
-          disabled={undoDepth === 0 || readOnly}
+          onClick={undo}
+          disabled={!canUndo || readOnly}
           className="btn-secondary"
           title="Undoes only local edits (remote & server edits are ignored)"
         >
           Undo ({undoDepth})
         </button>
-        <button
-          onClick={() => undoManager.redo()}
-          disabled={redoDepth === 0 || readOnly}
-          className="btn-secondary"
-        >
+        <button onClick={redo} disabled={!canRedo || readOnly} className="btn-secondary">
           Redo ({redoDepth})
         </button>
         <button
@@ -192,7 +167,23 @@ export function SharedTextPanel({ doc, readOnly, peers, onCursorChange }: Shared
           className="btn-primary"
           title="Sends 30 incremental updates to trigger automatic V2 compaction (threshold: 25)"
         >
-          {stressRunning ? "Pushing 30 edits..." : "Stress 30 Edits (Trigger Compaction)"}
+          {stressRunning ? "Pushing 30 edits..." : "Stress 30 Edits (Compaction)"}
+        </button>
+        <button
+          onClick={handleLargePush}
+          disabled={readOnly}
+          className="btn-secondary"
+          title="Inserts ~560 KiB to exercise automatic Convex Storage pushLarge upload"
+        >
+          Large Push (~560 KiB)
+        </button>
+        <button
+          onClick={handleTestBeforeUpdate}
+          disabled={readOnly}
+          className="btn-secondary"
+          title="Inserts FORBIDDEN_WORD to trigger exposeApi beforeUpdate rejection"
+        >
+          Test beforeUpdate Guard
         </button>
       </div>
 
@@ -203,17 +194,16 @@ export function SharedTextPanel({ doc, readOnly, peers, onCursorChange }: Shared
         onSelect={handleSelect}
         onBlur={() => onCursorChange(null)}
         readOnly={readOnly}
-        placeholder="Type here... Open a second tab to see live sync, cursors, and local UndoManager isolation."
+        placeholder="Type here... Open a second tab to see live sync, cursors, unsyncedChanges, and local UndoManager isolation."
         className="styled-textarea"
       />
 
       {peerCursors.length > 0 && (
         <div className="sub-panel">
-          <span className="sub-label">Remote Cursors (Awareness)</span>
+          <span className="sub-label">Remote Cursors</span>
           <div className="pill-row">
             {peerCursors.map(({ clientId, state }) => (
-              <span key={clientId} className="presence-pill" style={{ borderColor: state.color }}>
-                <span className="dot" style={{ background: state.color }} />
+              <span key={clientId} className="presence-pill">
                 {state.name}: pos {state.cursor?.start}
                 {state.cursor && state.cursor.end !== state.cursor.start
                   ? `..${state.cursor.end}`
@@ -234,7 +224,7 @@ export function SharedTextPanel({ doc, readOnly, peers, onCursorChange }: Shared
               <span key={pin.id} className="pin-pill">
                 <strong>{pin.label}</strong> → live index: <code>{pin.index ?? "unmapped"}</code>
                 <button
-                  onClick={() => yPins.delete(pin.id)}
+                  onClick={() => deletePin(pin.id)}
                   disabled={readOnly}
                   className="btn-mini"
                   aria-label="Remove pin"

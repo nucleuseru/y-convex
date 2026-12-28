@@ -71,6 +71,13 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         },
         Name
       >;
+      generateUploadUrl: FunctionReference<
+        "mutation",
+        "internal",
+        {},
+        string,
+        Name
+      >;
       getDocMeta: FunctionReference<
         "query",
         "internal",
@@ -139,9 +146,72 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
           docId: string;
           encoding?: "v1" | "v2";
           maxUpdateBytes?: number;
+          onStoreDocument?: {
+            debounceMs?: number;
+            handle: string;
+            maxWaitMs?: number;
+          };
           update: ArrayBuffer;
         },
         { inserted: boolean; seq: number; snapshotGeneration: number },
+        Name
+      >;
+      pushLarge: FunctionReference<
+        "action",
+        "internal",
+        {
+          docId: string;
+          encoding?: "v1" | "v2";
+          maxLargeUpdateBytes?: number;
+          onStoreDocument?: {
+            debounceMs?: number;
+            handle: string;
+            maxWaitMs?: number;
+          };
+          storageId: string;
+        },
+        { inserted: boolean; seq: number; snapshotGeneration: number },
+        Name
+      >;
+      pushLargeFromChunks: FunctionReference<
+        "action",
+        "internal",
+        {
+          chunkFileIds: Array<string>;
+          docId: string;
+          encoding?: "v1" | "v2";
+          maxLargeUpdateBytes?: number;
+          onStoreDocument?: {
+            debounceMs?: number;
+            handle: string;
+            maxWaitMs?: number;
+          };
+        },
+        { inserted: boolean; seq: number; snapshotGeneration: number },
+        Name
+      >;
+      seedIfEmpty: FunctionReference<
+        "mutation",
+        "internal",
+        {
+          docId: string;
+          encoding?: "v1" | "v2";
+          maxUpdateBytes?: number;
+          update: ArrayBuffer;
+        },
+        { seeded: boolean; seq: number; snapshotGeneration: number },
+        Name
+      >;
+      seedLargeIfEmptyFromChunks: FunctionReference<
+        "action",
+        "internal",
+        {
+          chunkFileIds: Array<string>;
+          docId: string;
+          encoding?: "v1" | "v2";
+          maxLargeUpdateBytes?: number;
+        },
+        { seeded: boolean; seq: number; snapshotGeneration: number },
         Name
       >;
       setDocConfig: FunctionReference<
@@ -156,6 +226,13 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
           snapshotGeneration: number;
           updatedAt: number;
         },
+        Name
+      >;
+      stageUploadChunk: FunctionReference<
+        "action",
+        "internal",
+        { chunk: ArrayBuffer },
+        string,
         Name
       >;
     };
@@ -203,7 +280,16 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
       restoreVersion: FunctionReference<
         "action",
         "internal",
-        { compensatingUpdate?: ArrayBuffer; docId?: string; versionId: string },
+        {
+          compensatingUpdate?: ArrayBuffer;
+          docId?: string;
+          onStoreDocument?: {
+            debounceMs?: number;
+            handle: string;
+            maxWaitMs?: number;
+          };
+          versionId: string;
+        },
         { docId: string; seq: number; snapshotGeneration: number },
         Name
       >;
