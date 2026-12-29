@@ -7,16 +7,16 @@
     "y-convex",
     "yjs"
   ],
-  "homepage": "https://github.com/nucleus48/y-convex#readme",
+  "homepage": "https://github.com/nucleuseru/y-convex#readme",
   "bugs": {
-    "url": "https://github.com/nucleus48/y-convex/issues",
+    "url": "https://github.com/nucleuseru/y-convex/issues",
     "email": "nucleuserumagborie@gmail.com"
   },
   "license": "ISC",
-  "author": "nucleus48 <nucleuserumagborie@gmail.com>",
+  "author": "nucleuseru <nucleuserumagborie@gmail.com>",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/nucleus48/y-convex.git"
+    "url": "git+https://github.com/nucleuseru/y-convex.git"
   },
   "files": [
     "dist",
