@@ -1,3 +1,20 @@
+# [2.0.0](https://github.com/nucleuseru/y-convex/compare/v1.0.1...v2.0.0) (2026-12-29)
+
+
+* feat!: implement v2 Yjs sync engine, provider, and example app ([3d491ba](https://github.com/nucleuseru/y-convex/commit/3d491ba21dfadebd9795753e11b8eae2c68b6fd2))
+
+
+### Features
+
+* add sync state visibility, large pushes, lifecycle hooks, and React bindings ([a02fe04](https://github.com/nucleuseru/y-convex/commit/a02fe043224c5a33354919090362348e25843eca))
+
+
+### BREAKING CHANGES
+
+* Removes all v1 schema columns, function APIs, and the
+useYConvexSync hook. Consumers must migrate to the v2 schema, exposeApi
+endpoints, and useYConvexProvider / useYConvexAwareness hooks.
+
 # 1.0.1 (2026-03-11)
 
 ### Features
