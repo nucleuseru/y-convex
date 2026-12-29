@@ -46,13 +46,13 @@ const provider = new ConvexProvider(client, api.yconvex, docId, doc, options);
 
 ## Methods
 
-| Method         | Description                                                                                                                                 |
-| -------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
+| Method         | Description                                                                                                                                   |
+| -------------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
 | `connect()`    | Connects `BroadcastChannel`, browser `online`/`offline`/`pagehide`/`pageshow` listeners, runs `init`, and subscribes to `pull` and awareness. |
-| `disconnect()` | Tears down subscriptions, timers, `BroadcastChannel`, and listeners; removes local awareness on Convex and clears remote awareness locally. |
-| `resync()`     | Re-runs `init` and re-subscribes to `pull` from the latest sequence cursor.                                                                 |
-| `flush()`      | Immediately flushes any queued local updates to Convex (resolves once in-flight pushes complete).                                           |
-| `destroy()`    | Detaches `Y.Doc` and `Awareness` listeners, calls `disconnect()`, destroys owned `Awareness`, and cleans up `ObservableV2`.                 |
+| `disconnect()` | Tears down subscriptions, timers, `BroadcastChannel`, and listeners; removes local awareness on Convex and clears remote awareness locally.   |
+| `resync()`     | Re-runs `init` and re-subscribes to `pull` from the latest sequence cursor.                                                                   |
+| `flush()`      | Immediately flushes any queued local updates to Convex (resolves once in-flight pushes complete).                                             |
+| `destroy()`    | Detaches `Y.Doc` and `Awareness` listeners, calls `disconnect()`, destroys owned `Awareness`, and cleans up `ObservableV2`.                   |
 
 ## Events (`ObservableV2`)
 
