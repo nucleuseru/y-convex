@@ -20,7 +20,7 @@
   - Client-side outbound batching and retry with exponential backoff.
   - Proper transaction origin (`provider`) for `Y.UndoManager` and `y-indexeddb` compatibility.
 - **Cross-Tab Sync (`BroadcastChannel`)**: Instant same-origin tab synchronization for document updates and awareness (`disableBc: true` to opt out).
-- **Auth Guards (`exposeApi`)**: Plug `auth`, `checkRead`, and `checkWrite` into `exposeApi`, plus client-side `readOnly` mode.
+- **Auth Guards (`exposeApi`)**: Plug `auth`, `checkRead`, `checkWrite`, and `checkAwarenessWrite` into `exposeApi`, plus client-side `readOnly` and `awarenessWriteInReadOnly` modes.
 - **Minimal Server Helper (`YConvex`)**: Hydrate `Y.Doc` instances on the Convex backend (`getDoc`, `getDocState`, `getDocMeta`), push server updates (`applyUpdate`), and clean up all document artifacts (`deleteDoc`).
 - **Thin React Hooks (`y-convex/react`)**: `useYConvexProvider` and `useYConvexAwareness`.
 

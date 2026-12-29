@@ -30,7 +30,7 @@ const provider = new ConvexProvider(client, api.yconvex, docId, doc, options);
 | `cursorAdvanceBatchSize`   | `number`               | `20`               | Number of applied updates before advancing the `pull` query's `afterSeq` cursor.                                                                                                    |
 | `disableBc`                | `boolean`              | `false`            | Disable same-origin cross-tab `BroadcastChannel` sync.                                                                                                                              |
 | `bcChannelPrefix`          | `string`               | `"y-convex"`       | Prefix for the `BroadcastChannel` name (`${prefix}:${docId}`).                                                                                                                      |
-| `maxRetryDelayMs`          | `number`               | `10_000`           | Maximum exponential backoff delay (ms) for retrying failed `init`/`push` calls.                                                                                                     |
+| `maxRetryDelayMs`          | `number`               | `10_000`           | Maximum exponential backoff delay (ms) for retrying failed `init`/`push` calls (min `1_000`).                                                                                       |
 | `fetch`                    | `typeof fetch`         | `globalThis.fetch` | Custom `fetch` implementation for downloading offloaded snapshots (`updateUrl`).                                                                                                    |
 
 ## Properties
@@ -48,7 +48,7 @@ const provider = new ConvexProvider(client, api.yconvex, docId, doc, options);
 
 | Method         | Description                                                                                                                                 |
 | -------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
-| `connect()`    | Connects `BroadcastChannel`, browser `online`/`offline`/`pagehide` listeners, runs `init`, and subscribes to `pull` and awareness.          |
+| `connect()`    | Connects `BroadcastChannel`, browser `online`/`offline`/`pagehide`/`pageshow` listeners, runs `init`, and subscribes to `pull` and awareness. |
 | `disconnect()` | Tears down subscriptions, timers, `BroadcastChannel`, and listeners; removes local awareness on Convex and clears remote awareness locally. |
 | `resync()`     | Re-runs `init` and re-subscribes to `pull` from the latest sequence cursor.                                                                 |
 | `flush()`      | Immediately flushes any queued local updates to Convex (resolves once in-flight pushes complete).                                           |
