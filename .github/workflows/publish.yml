@@ -39,6 +39,9 @@ jobs:
       - name: Verify
         run: pnpm verify
 
+      - name: Update npm for staged publishing
+        run: npm install -g npm@latest
+
       - name: Release
         uses: cycjimmy/semantic-release-action@v6
         env:
@@ -49,5 +52,6 @@ jobs:
             @semantic-release/release-notes-generator
             @semantic-release/changelog
             @semantic-release/npm
+            @semantic-release/exec
             @semantic-release/github
             @semantic-release/git
