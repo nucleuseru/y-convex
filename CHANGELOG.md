@@ -1,3 +1,15 @@
+# [2.1.0](https://github.com/nucleuseru/y-convex/compare/v2.0.0...v2.1.0) (2026-12-29)
+
+
+### Bug Fixes
+
+* harden sync engine, provider, awareness, and replace test suite ([5b01cc6](https://github.com/nucleuseru/y-convex/commit/5b01cc678dea92c813abe1251fdd094e658bc3c5))
+
+
+### Features
+
+* improve Yjs ecosystem compatibility and add checkAwarenessWrite guard ([c9fbd86](https://github.com/nucleuseru/y-convex/commit/c9fbd86263f5d515f154e923508bca9b377b8576))
+
 # [2.0.0](https://github.com/nucleuseru/y-convex/compare/v1.0.1...v2.0.0) (2026-12-29)
 
 
