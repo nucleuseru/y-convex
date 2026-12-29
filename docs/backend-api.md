@@ -24,14 +24,14 @@ export const { init, push, pull, pushAwareness, pullAwareness, removeAwareness }
 
 ### Returned Endpoints
 
-| Export            | Convex Type | Guard Called                  | Description                                                                                                                              |
-| ----------------- | ----------- | ----------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
-| `init`            | `action`    | `auth("read")`, `checkRead`   | State-vector handshake returning missing diff (inline V1 or storage URL V2), `serverStateVector`, `latestSeq`, and `snapshotGeneration`. |
-| `push`            | `mutation`  | `auth("write")`, `checkWrite` | Appends a V1 Yjs update for `docId`.                                                                                                     |
-| `pull`            | `query`     | `auth("read")`, `checkRead`   | Reactive incremental pull of updates after `afterSeq`, with `needsResync` gap detection.                                                 |
-| `pushAwareness`   | `mutation`  | `auth("write")`, `checkWrite` | Upserts a client's encoded awareness state with TTL refresh.                                                                             |
-| `pullAwareness`   | `query`     | `auth("read")`, `checkRead`   | Reactive query returning active awareness rows for `docId`.                                                                              |
-| `removeAwareness` | `mutation`  | `auth("write")`, `checkWrite` | Immediately removes a client's awareness row on disconnect.                                                                              |
+| Export            | Convex Type | Guard Called                                             | Description                                                                                                                              |
+| ----------------- | ----------- | -------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| `init`            | `action`    | `auth("read")`, `checkRead`                              | State-vector handshake returning missing diff (inline V1 or storage URL V2), `serverStateVector`, `latestSeq`, and `snapshotGeneration`. |
+| `push`            | `mutation`  | `auth("write")`, `checkWrite`                            | Appends a V1 Yjs update for `docId`.                                                                                                     |
+| `pull`            | `query`     | `auth("read")`, `checkRead`                              | Reactive incremental pull of updates after `afterSeq`, with `needsResync` gap detection.                                                 |
+| `pushAwareness`   | `mutation`  | `checkAwarenessWrite` (or `auth("write")`, `checkWrite`) | Upserts a client's encoded awareness state with TTL refresh.                                                                             |
+| `pullAwareness`   | `query`     | `auth("read")`, `checkRead`                              | Reactive query returning active awareness rows for `docId`.                                                                              |
+| `removeAwareness` | `mutation`  | `checkAwarenessWrite` (or `auth("write")`, `checkWrite`) | Immediately removes a client's awareness row on disconnect.                                                                              |
 
 ### `ExposeApiOptions`
 
@@ -39,7 +39,8 @@ export const { init, push, pull, pushAwareness, pullAwareness, removeAwareness }
 | ---------------------- | ---------------------------------------------------------------- | ------------------- | ---------------------------------------------------------------------------------------------- |
 | `auth`                 | `(ctx, docId, mode: "read" \| "write") => Promise<void> \| void` | —                   | Unified authorization guard called before every read or write operation. Throw to deny access. |
 | `checkRead`            | `(ctx, docId) => Promise<void> \| void`                          | —                   | Additional read guard for `init`, `pull`, and `pullAwareness`.                                 |
-| `checkWrite`           | `(ctx, docId) => Promise<void> \| void`                          | —                   | Additional write guard for `push`, `pushAwareness`, and `removeAwareness`.                     |
+| `checkWrite`           | `(ctx, docId) => Promise<void> \| void`                          | —                   | Additional write guard for `push` (and `pushAwareness`/`removeAwareness` by default).          |
+| `checkAwarenessWrite`  | `(ctx, docId) => Promise<void> \| void`                          | —                   | Optional guard for `pushAwareness`/`removeAwareness` (uses `auth("read")` when set).           |
 | `maxUpdateBytes`       | `number`                                                         | `524_288` (512 KiB) | Maximum inline V1 byte size accepted by `push`.                                                |
 | `compactionThreshold`  | `number`                                                         | `100`               | Number of pending updates before automatic snapshot compaction triggers.                       |
 | `inlineThresholdBytes` | `number`                                                         | `524_288` (512 KiB) | Byte threshold above which `init` returns a storage URL instead of inline bytes.               |

@@ -108,9 +108,9 @@
     "semantic_hash": ""
   },
   "package.json": {
-    "mtime": 1798507794.5112457,
-    "seen": 1798508492.539571,
-    "ast_hash": "303566e9c86fa81aa02e99c1cd6a68b0",
+    "mtime": 1798513172.0563374,
+    "seen": 1798513394.9830894,
+    "ast_hash": "ff1b611b0bdf254530834e908df6b93d",
     "semantic_hash": ""
   },
   "renovate.json": {
@@ -126,9 +126,9 @@
     "semantic_hash": "c70d989b6d222638fac6b584754dcac4"
   },
   "src/client/index.ts": {
-    "mtime": 1798508203.9975379,
-    "seen": 1798508492.5395832,
-    "ast_hash": "4792cbd1b67c58d14939f865569e7f48",
+    "mtime": 1798513172.0483375,
+    "seen": 1798513394.983115,
+    "ast_hash": "cf680f5ef17adc0eb1e9175bce055fb2",
     "semantic_hash": ""
   },
   "src/component/_generated/api.ts": {
@@ -390,9 +390,9 @@
     "semantic_hash": ""
   },
   "src/client/index.test.ts": {
-    "mtime": 1798511058.9426332,
-    "seen": 1798511828.3306725,
-    "ast_hash": "2e0ecb49f42f8316002e976e39d8edaa",
+    "mtime": 1798513200.3714223,
+    "seen": 1798513394.983111,
+    "ast_hash": "79f84b92b7fcf7e88fc3e7f25a2e4dda",
     "semantic_hash": ""
   },
   "src/component/awareness.ts": {
@@ -408,15 +408,15 @@
     "semantic_hash": ""
   },
   "src/provider/index.test.ts": {
-    "mtime": 1798511315.7408159,
-    "seen": 1798511828.330702,
-    "ast_hash": "f9cbc8e4d1db75835f2a000d934557bb",
+    "mtime": 1798513322.6867893,
+    "seen": 1798513394.9831867,
+    "ast_hash": "c8e26edbc6869df1cfebae44bbe17070",
     "semantic_hash": ""
   },
   "src/provider/index.ts": {
-    "mtime": 1798511115.9532075,
-    "seen": 1798511828.330704,
-    "ast_hash": "cfc5e6b3e9eeea813b0dec6a9a496f5b",
+    "mtime": 1798513359.9739,
+    "seen": 1798513394.9831903,
+    "ast_hash": "f859eb210d29112e196eda2a15da4962",
     "semantic_hash": ""
   },
   "example/convex/documents.ts": {
@@ -456,15 +456,15 @@
     "semantic_hash": ""
   },
   "docs/backend-api.md": {
-    "mtime": 1798508782.608319,
-    "seen": 1798508804.2399917,
-    "ast_hash": "01510afcc882b02410fbbeacc801cd6b",
+    "mtime": 1798513295.4667082,
+    "seen": 1798513394.9833295,
+    "ast_hash": "80d16407663bf7deb22137de97f3a6a4",
     "semantic_hash": ""
   },
   "docs/features-and-recipes.md": {
-    "mtime": 1798508782.611319,
-    "seen": 1798508804.2399936,
-    "ast_hash": "adc7ce1a16cf5a7ba2a8ea921b596205",
+    "mtime": 1798513291.638697,
+    "seen": 1798513394.9833364,
+    "ast_hash": "6ae0094d720a3f9b787ef699df002584",
     "semantic_hash": ""
   },
   "docs/getting-started.md": {

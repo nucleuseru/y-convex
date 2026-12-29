@@ -1023,4 +1023,208 @@ describe("ConvexProvider Awareness & BroadcastChannel", () => {
     await t.mutation(api.lib.deleteDoc, { docId: "bc-isolated" });
     await t.finishInProgressScheduledFunctions();
   });
+
+  it("diffs async y-indexeddb hydration arriving before init completes instead of pushing redundant state", async () => {
+    const t = convexTest(schema, modules);
+    const { client: seedClient, drain: seedDrain } = createReactiveBrowserClient(t);
+
+    // Seed server with a 5 KiB document
+    const seedDoc = new Y.Doc();
+    seedDoc.getText("content").insert(0, "a".repeat(5_000));
+    const cachedSnapshot = Y.encodeStateAsUpdate(seedDoc);
+
+    const seeder = new ConvexProvider(seedClient, componentSyncApi, "idb-async", seedDoc, {
+      batchIntervalMs: 0,
+      disableBc: true,
+    });
+    await seeder.whenSynced;
+    seeder.destroy();
+    await seedDrain();
+
+    // Simulate reload with delayed init so IndexedDB hydration lands while init is in flight
+    const base = createReactiveBrowserClient(t);
+    const delayedClient: ConvexBrowserLikeClient = {
+      ...base.client,
+      action: async (fn, args) => {
+        if (getFunctionName(fn) === "lib:init") {
+          await new Promise((r) => setTimeout(r, 40));
+        }
+        return await base.client.action(fn, args);
+      },
+    };
+
+    // 1) Pure already-synced IndexedDB state -> 0 pushes
+    const reloadDoc = new Y.Doc();
+    const provider = new ConvexProvider(delayedClient, componentSyncApi, "idb-async", reloadDoc, {
+      batchIntervalMs: 0,
+      disableBc: true,
+    });
+    await new Promise((r) => setTimeout(r, 5));
+    Y.applyUpdate(reloadDoc, cachedSnapshot, { name: "y-indexeddb" });
+
+    await provider.whenSynced;
+    expect(reloadDoc.getText("content").toString()).toBe("a".repeat(5_000));
+    expect(base.counts.push).toBe(0);
+    provider.destroy();
+
+    // 2) IndexedDB state + an offline edit -> pushes ONLY the small diff, not the 5 KiB base
+    const offlineDoc = new Y.Doc();
+    let pushedBytes = 0;
+    const trackingClient: ConvexBrowserLikeClient = {
+      ...delayedClient,
+      mutation: async (fn, args) => {
+        if (getFunctionName(fn) === "lib:push") {
+          pushedBytes = (args as { update: ArrayBuffer }).update.byteLength;
+        }
+        return await delayedClient.mutation(fn, args);
+      },
+    };
+    const provider2 = new ConvexProvider(
+      trackingClient,
+      componentSyncApi,
+      "idb-async",
+      offlineDoc,
+      {
+        batchIntervalMs: 0,
+        disableBc: true,
+      },
+    );
+    await new Promise((r) => setTimeout(r, 5));
+    Y.applyUpdate(offlineDoc, cachedSnapshot, { name: "y-indexeddb" });
+    offlineDoc.getText("content").insert(5_000, "-offline");
+
+    await provider2.whenSynced;
+    expect(base.counts.push).toBe(1);
+    expect(pushedBytes).toBeLessThan(200);
+    expect(offlineDoc.getText("content").toString()).toBe(`${"a".repeat(5_000)}-offline`);
+
+    provider2.destroy();
+    await base.drain();
+    await t.mutation(api.lib.deleteDoc, { docId: "idb-async" });
+    await t.finishInProgressScheduledFunctions();
+  });
+
+  it("bisects oversized merged batches and stops infinite retry loops on single oversized updates", async () => {
+    const t = convexTest(schema, modules);
+    const base = createReactiveBrowserClient(t);
+    const maxBytes = 256;
+    let rejectedCalls = 0;
+
+    const limitedClient: ConvexBrowserLikeClient = {
+      ...base.client,
+      mutation: async (fn, args) => {
+        if (getFunctionName(fn) === "lib:push") {
+          const update = (args as { update: ArrayBuffer }).update;
+          if (update.byteLength > maxBytes) {
+            rejectedCalls++;
+            throw new Error(
+              `Update size (${update.byteLength} bytes) exceeds maximum allowed (${maxBytes} bytes)`,
+            );
+          }
+        }
+        return await base.client.mutation(fn, args);
+      },
+    };
+
+    const doc = new Y.Doc();
+    const errors: string[] = [];
+    const provider = new ConvexProvider(limitedClient, componentSyncApi, "size-limit", doc, {
+      batchIntervalMs: 500,
+      maxRetryDelayMs: 1_000,
+      disableBc: true,
+    });
+    provider.on("connection-error", (err) => errors.push(err.message));
+    await provider.whenSynced;
+
+    // 1) Two valid updates (~160B each) that together exceed 256B -> bisected and both succeed!
+    doc.getText("content").insert(0, "a".repeat(140));
+    doc.getText("content").insert(140, "b".repeat(140));
+    await provider.flush();
+
+    expect(errors).toEqual([]);
+    expect(provider.synced).toBe(true);
+
+    // Verify server received both bisected chunks intact
+    const readerDoc = new Y.Doc();
+    const reader = new ConvexProvider(limitedClient, componentSyncApi, "size-limit", readerDoc, {
+      readOnly: true,
+      disableBc: true,
+    });
+    await reader.whenSynced;
+    expect(readerDoc.getText("content").toString()).toBe(`${"a".repeat(140)}${"b".repeat(140)}`);
+
+    // 2) Single oversized update (> 256B) -> emits error once, stays synced=false, does NOT retry in a loop
+    const rejectedBefore = rejectedCalls;
+    doc.getText("content").insert(280, "x".repeat(400));
+    await provider.flush();
+
+    expect(errors.length).toBe(1);
+    expect(errors[0]).toMatch(/exceeds maximum allowed/);
+    expect(provider.synced).toBe(false);
+    expect(rejectedCalls).toBe(rejectedBefore + 1);
+
+    // Wait past the 500ms initial retry backoff to verify no infinite retry loop was scheduled
+    await new Promise((r) => setTimeout(r, 650));
+    expect(rejectedCalls).toBe(rejectedBefore + 1);
+    expect(errors.length).toBe(1);
+
+    reader.destroy();
+    provider.destroy();
+    await base.drain();
+    await t.mutation(api.lib.deleteDoc, { docId: "size-limit" });
+    await t.finishInProgressScheduledFunctions();
+  });
+
+  it("accepts duck-typed external Awareness instances from different y-protocols copies", async () => {
+    const t = convexTest(schema, modules);
+    const { client, counts, drain } = createReactiveBrowserClient(t);
+
+    const doc = new Y.Doc();
+    const realAwareness = new Awareness(doc);
+    let destroyed = false;
+    const foreignAwareness = {
+      doc: realAwareness.doc,
+      clientID: realAwareness.clientID,
+      states: realAwareness.states,
+      meta: realAwareness.meta,
+      getStates: () => realAwareness.getStates(),
+      getLocalState: () => realAwareness.getLocalState(),
+      setLocalState: (s: Record<string, unknown> | null) => realAwareness.setLocalState(s),
+      setLocalStateField: (f: string, v: unknown) => realAwareness.setLocalStateField(f, v),
+      on: realAwareness.on.bind(realAwareness),
+      off: realAwareness.off.bind(realAwareness),
+      emit: realAwareness.emit.bind(realAwareness),
+      destroy: () => {
+        destroyed = true;
+        realAwareness.destroy();
+      },
+    };
+
+    const provider = new ConvexProvider(client, componentSyncApi, "foreign-aw", doc, {
+      // oxlint-disable-next-line typescript/no-unsafe-type-assertion
+      awareness: foreignAwareness as unknown as Awareness,
+      awarenessThrottleMs: 20,
+      disableBc: true,
+    });
+
+    // Preserves the exact external instance rather than creating a disconnected one
+    expect(provider.awareness).toBe(foreignAwareness);
+    await provider.whenSynced;
+
+    provider.awareness.setLocalState({ user: { name: "ForeignPeer" } });
+    await waitFor(() => counts.pushAwareness > 0);
+    await new Promise((r) => setTimeout(r, 40));
+    await drain();
+    const rows = await t.query(api.awareness.pullAwareness, { docId: "foreign-aw" });
+    expect(rows.some((r) => r.clientId === doc.clientID)).toBe(true);
+
+    // Destroying provider does not destroy caller-owned external Awareness
+    provider.destroy();
+    expect(destroyed).toBe(false);
+
+    realAwareness.destroy();
+    await drain();
+    await t.mutation(api.lib.deleteDoc, { docId: "foreign-aw" });
+    await t.finishInProgressScheduledFunctions();
+  });
 });

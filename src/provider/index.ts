@@ -158,6 +158,25 @@ type BroadcastMessage =
   | { type: "awareness"; update: Uint8Array }
   | { type: "awareness-remove"; clientId: number };
 
+function isAwarenessLike(value: unknown): value is Awareness {
+  if (value instanceof Awareness) return true;
+  if (typeof value !== "object" || value === null) return false;
+  return (
+    typeof Reflect.get(value, "getStates") === "function" &&
+    typeof Reflect.get(value, "getLocalState") === "function" &&
+    typeof Reflect.get(value, "setLocalState") === "function" &&
+    typeof Reflect.get(value, "on") === "function" &&
+    typeof Reflect.get(value, "off") === "function" &&
+    Reflect.get(value, "states") instanceof Map &&
+    Reflect.get(value, "meta") instanceof Map
+  );
+}
+
+function isPayloadTooLargeError(err: unknown): boolean {
+  const message = err instanceof Error ? err.message : String(err);
+  return /exceeds maximum allowed/i.test(message);
+}
+
 function toError(err: unknown): Error {
   return err instanceof Error ? err : new Error(String(err));
 }
@@ -280,6 +299,7 @@ export class ConvexProvider extends ObservableV2<ConvexProviderEvents> {
   private connectionStatus: ConnectionStatus = "disconnected";
   private syncedState = false;
   private initialSyncComplete = false;
+  private hasSyncedOnce = false;
   private pullHasError = false;
   private whenSyncedPromise: Promise<void>;
   private resolveWhenSynced: (() => void) | undefined;
@@ -326,7 +346,7 @@ export class ConvexProvider extends ObservableV2<ConvexProviderEvents> {
     this.docId = docId;
     this.doc = doc;
 
-    if (options.awareness instanceof Awareness) {
+    if (isAwarenessLike(options.awareness)) {
       this.awareness = options.awareness;
       this.ownsAwareness = false;
     } else {
@@ -521,15 +541,19 @@ export class ConvexProvider extends ObservableV2<ConvexProviderEvents> {
 
     const run = async () => {
       this.lastFlushFailed = false;
+      const chunks: Uint8Array[][] = [];
       while (
-        this.pendingUpdates.length > 0 &&
+        (chunks.length > 0 || this.pendingUpdates.length > 0) &&
         this.shouldConnect &&
         this.initialSyncComplete &&
         !this.destroyed &&
         !this.readOnly
       ) {
-        const batch = this.pendingUpdates;
-        this.pendingUpdates = [];
+        const nextChunk = chunks.shift();
+        const batch = nextChunk ?? this.pendingUpdates;
+        if (!nextChunk) {
+          this.pendingUpdates = [];
+        }
         const merged = batch.length === 1 ? batch[0] : Y.mergeUpdates(batch);
 
         if (!hasUpdateContent(merged)) {
@@ -543,15 +567,8 @@ export class ConvexProvider extends ObservableV2<ConvexProviderEvents> {
           });
           this.retryAttempt = 0;
         } catch (err) {
-          // Put failed batch back at the front so edits are never lost
-          this.pendingUpdates = [merged, ...this.pendingUpdates];
-          this.lastFlushFailed = true;
-          if (this.shouldConnect && !this.destroyed) {
-            this.setSynced(false);
-            this.emit("connection-error", [toError(err)]);
-            this.scheduleRetry(() => {
-              void this.flush();
-            });
+          if (this.handlePushError(err, batch, merged, chunks)) {
+            continue;
           }
           return;
         }
@@ -559,6 +576,7 @@ export class ConvexProvider extends ObservableV2<ConvexProviderEvents> {
 
       if (
         this.pendingUpdates.length === 0 &&
+        !this.lastFlushFailed &&
         !this.pullHasError &&
         this.shouldConnect &&
         this.initialSyncComplete &&
@@ -575,6 +593,38 @@ export class ConvexProvider extends ObservableV2<ConvexProviderEvents> {
     });
     this.flushingPromise = promise;
     await promise;
+  }
+
+  /**
+   * Handles a failed `push` mutation. Returns `true` if `flush()` should continue
+   * processing bisected chunks, or `false` to stop the current flush loop.
+   */
+  private handlePushError(
+    err: unknown,
+    batch: Uint8Array[],
+    merged: Uint8Array,
+    chunks: Uint8Array[][],
+  ): boolean {
+    if (isPayloadTooLargeError(err) && batch.length > 1) {
+      // Bisect merged batch in causal order so valid individual updates can still be pushed
+      const mid = Math.ceil(batch.length / 2);
+      chunks.unshift(batch.slice(0, mid), batch.slice(mid));
+      return true;
+    }
+
+    // Re-queue failed update(s) in causal order so no edits are lost or cause Yjs clock gaps
+    this.pendingUpdates = [merged, ...chunks.flat(), ...this.pendingUpdates];
+    this.lastFlushFailed = true;
+    if (this.shouldConnect && !this.destroyed) {
+      this.setSynced(false);
+      this.emit("connection-error", [toError(err)]);
+      if (!isPayloadTooLargeError(err)) {
+        this.scheduleRetry(() => {
+          void this.flush();
+        });
+      }
+    }
+    return false;
   }
 
   public override destroy(): void {
@@ -656,6 +706,7 @@ export class ConvexProvider extends ObservableV2<ConvexProviderEvents> {
         this.snapshotGeneration = result.snapshotGeneration;
         this.retryAttempt = 0;
         this.initialSyncComplete = true;
+        this.hasSyncedOnce = true;
 
         this.subscribePull();
         this.setStatus("connected");
@@ -993,6 +1044,14 @@ export class ConvexProvider extends ObservableV2<ConvexProviderEvents> {
     if (origin === this || this.destroyed || this.readOnly) return;
 
     this.broadcastMessage({ type: "sync", update });
+
+    // Before the first sync completes (e.g. async y-indexeddb hydration or edits while
+    // init is in flight), mark needsInitialPush so performSync diffs the doc against
+    // serverStateVector instead of pushing already-synced history.
+    if (!this.hasSyncedOnce) {
+      this.needsInitialPush = true;
+      return;
+    }
 
     this.pendingUpdates.push(update);
 

@@ -114,7 +114,7 @@
   "peerDependencies": {
     "convex": "^1.31.7",
     "react": "^18.3.1 || ^19.0.0",
-    "yjs": "*"
+    "yjs": "^13.5.0"
   },
   "peerDependenciesMeta": {
     "yjs": {

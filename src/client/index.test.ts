@@ -151,6 +151,88 @@ describe("exposeApi authorization & option forwarding", () => {
     expect(authCalls.some((c) => c.mode === "read")).toBe(true);
     expect(authCalls.some((c) => c.mode === "write")).toBe(true);
   });
+
+  it("supports checkAwarenessWrite so read-only viewers can publish presence while document writes stay blocked", async () => {
+    const exposed = exposeApi(components.yconvex, {
+      auth: async (ctx, _docId, mode) => {
+        const identity = await ctx.auth.getUserIdentity();
+        if (!identity) {
+          throw new Error("Unauthenticated");
+        }
+        if (mode === "write" && identity.subject !== "editor") {
+          throw new Error("Write forbidden");
+        }
+      },
+      checkWrite: async (ctx) => {
+        const identity = await ctx.auth.getUserIdentity();
+        if (identity?.subject !== "editor") {
+          throw new Error("Write forbidden");
+        }
+      },
+      checkAwarenessWrite: async (_ctx, docId) => {
+        if (docId === "no-presence-doc") {
+          throw new Error("Awareness forbidden");
+        }
+      },
+    });
+
+    const t = convexTest(defineSchema({}), {
+      "./_generated/api.ts": async () => ({}),
+      "./yconvex.ts": async () => exposed,
+    });
+    register(t, "yconvex");
+
+    const pushRef = makeFunctionReference<
+      "mutation",
+      { docId: string; update: ArrayBuffer },
+      { seq: number; snapshotGeneration: number; inserted: boolean }
+    >("yconvex:push");
+    const pushAwRef = makeFunctionReference<
+      "mutation",
+      { docId: string; clientId: number; update: ArrayBuffer },
+      null
+    >("yconvex:pushAwareness");
+    const pullAwRef = makeFunctionReference<
+      "query",
+      { docId: string },
+      Array<{ clientId: number }>
+    >("yconvex:pullAwareness");
+    const removeAwRef = makeFunctionReference<
+      "mutation",
+      { docId: string; clientId: number },
+      null
+    >("yconvex:removeAwareness");
+
+    const doc = new Y.Doc();
+    doc.getText("content").insert(0, "hello");
+    const updateBuf = toArrayBuffer(Y.encodeStateAsUpdate(doc));
+    const awBuf = toArrayBuffer(new Uint8Array([1, 2, 3]));
+
+    const viewer = t.withIdentity({ subject: "viewer" });
+
+    // Anonymous is still blocked via auth(..., "read")
+    await expect(
+      t.mutation(pushAwRef, { docId: "doc-1", clientId: 1, update: awBuf }),
+    ).rejects.toThrow("Unauthenticated");
+
+    // Viewer cannot push document updates
+    await expect(viewer.mutation(pushRef, { docId: "doc-1", update: updateBuf })).rejects.toThrow(
+      "Write forbidden",
+    );
+
+    // Viewer CAN push and remove awareness on allowed docs
+    await viewer.mutation(pushAwRef, { docId: "doc-1", clientId: 42, update: awBuf });
+    expect((await viewer.query(pullAwRef, { docId: "doc-1" })).map((r) => r.clientId)).toEqual([
+      42,
+    ]);
+    await viewer.mutation(removeAwRef, { docId: "doc-1", clientId: 42 });
+    expect(await viewer.query(pullAwRef, { docId: "doc-1" })).toEqual([]);
+
+    // checkAwarenessWrite can still deny specific docs
+    await expect(
+      viewer.mutation(pushAwRef, { docId: "no-presence-doc", clientId: 42, update: awBuf }),
+    ).rejects.toThrow("Awareness forbidden");
+  });
 });
 
 describe("YConvex server helper", () => {

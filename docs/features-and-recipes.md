@@ -66,7 +66,7 @@ const extension = yCollab(doc.getText("codemirror"), provider.awareness);
 
 ## Read-Only Viewers
 
-Combine server-side enforcement (`checkWrite` in `exposeApi`) with client-side `readOnly: true`:
+Combine server-side enforcement (`checkWrite` in `exposeApi`, plus optional `checkAwarenessWrite` if read-only viewers should broadcast presence) with client-side `readOnly: true`:
 
 ```ts
 const provider = new ConvexProvider(client, api.yconvex, docId, doc, {

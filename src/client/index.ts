@@ -36,10 +36,18 @@ export interface ExposeApiOptions {
    */
   checkRead?: (ctx: AnyQueryCtx | AnyActionCtx, docId: string) => Promise<void> | void;
   /**
-   * Called before write operations (`push`, `pushAwareness`, `removeAwareness`).
+   * Called before write operations (`push`, and by default `pushAwareness` / `removeAwareness`).
    * Throw an error to deny write access (for example, to enforce read-only permissions).
    */
   checkWrite?: (ctx: AnyMutationCtx | AnyActionCtx, docId: string) => Promise<void> | void;
+  /**
+   * Optional guard for awareness mutations (`pushAwareness`, `removeAwareness`).
+   * When omitted, falls back to `auth(..., "write")` and `checkWrite`.
+   * When provided, invokes `auth(..., "read")` (if set) and `checkAwarenessWrite` instead of
+   * `checkWrite`, allowing read-only viewers to publish presence/cursors with
+   * `ConvexProvider`'s `awarenessWriteInReadOnly: true`.
+   */
+  checkAwarenessWrite?: (ctx: AnyMutationCtx, docId: string) => Promise<void> | void;
   /** Maximum accepted inline update size in bytes (default: 512 KiB). */
   maxUpdateBytes?: number;
   /** Incremental update count threshold for automatic compaction (default: 100). */
@@ -74,6 +82,21 @@ async function assertWrite(
   if (options?.checkWrite) {
     await options.checkWrite(ctx, docId);
   }
+}
+
+async function assertAwarenessWrite(
+  options: ExposeApiOptions | undefined,
+  ctx: AnyMutationCtx,
+  docId: string,
+) {
+  if (options?.checkAwarenessWrite) {
+    if (options.auth) {
+      await options.auth(ctx, docId, "read");
+    }
+    await options.checkAwarenessWrite(ctx, docId);
+    return;
+  }
+  await assertWrite(options, ctx, docId);
 }
 
 export const exposeApi = (component: ComponentApi, options?: ExposeApiOptions) => {
@@ -148,7 +171,7 @@ export const exposeApi = (component: ComponentApi, options?: ExposeApiOptions) =
     },
     returns: v.null(),
     handler: async (ctx, args) => {
-      await assertWrite(options, ctx, args.docId);
+      await assertAwarenessWrite(options, ctx, args.docId);
       return await ctx.runMutation(component.awareness.pushAwareness, {
         ...args,
         ttlMs: options?.awarenessTtlMs,
@@ -180,7 +203,7 @@ export const exposeApi = (component: ComponentApi, options?: ExposeApiOptions) =
     },
     returns: v.null(),
     handler: async (ctx, args) => {
-      await assertWrite(options, ctx, args.docId);
+      await assertAwarenessWrite(options, ctx, args.docId);
       return await ctx.runMutation(component.awareness.removeAwareness, args);
     },
   });
