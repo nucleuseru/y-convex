@@ -11,7 +11,7 @@
 - Token cost: 0 input · 0 output
 
 ## Graph Freshness
-- Built from commit: `5b01cc67`
+- Built from commit: `c9fbd862`
 - Run `git rev-parse HEAD` and compare to check if the graph is stale.
 - Run `graphify update .` after code changes (no API cost).
 
@@ -81,22 +81,22 @@
 4. `compilerOptions` - 21 edges
 5. `toArrayBuffer()` - 17 edges
 6. `yjs` - 15 edges
-7. `compilerOptions` - 13 edges
+7. `YConvex` - 13 edges
 8. `compilerOptions` - 13 edges
-9. `YConvex` - 13 edges
+9. `compilerOptions` - 13 edges
 10. `exposeApi()` - 12 edges
 
 ## Surprising Connections (you probably didn't know these)
+- `Offline Persistence with `y-indexeddb`` --references--> `ConvexProvider`  [INFERRED]
+  docs/features-and-recipes.md → src/provider/index.ts
 - `Read-Only Viewers` --references--> `exposeApi()`  [INFERRED]
+  docs/features-and-recipes.md → src/client/index.ts
+- `Server-Side Document Reads & Writes (`YConvex`)` --references--> `YConvex`  [INFERRED]
   docs/features-and-recipes.md → src/client/index.ts
 - `Package Entry Points` --references--> `YConvexOptions`  [INFERRED]
   docs/README.md → src/client/index.ts
-- `Server-Side Document Reads & Writes (`YConvex`)` --references--> `YConvex`  [INFERRED]
-  docs/features-and-recipes.md → src/client/index.ts
-- `Package Exports` --references--> `ComponentApi`  [INFERRED]
-  .agents/skills/convex-create-component/references/packaged-components.md → src/component/_generated/component.ts
-- `Offline Persistence with `y-indexeddb`` --references--> `ConvexProvider`  [INFERRED]
-  docs/features-and-recipes.md → src/provider/index.ts
+- `4. Connect from Vanilla JS / Editor Bindings` --references--> `ConvexProvider`  [INFERRED]
+  docs/getting-started.md → src/provider/index.ts
 
 ## Import Cycles
 - None detected.
@@ -287,7 +287,7 @@ Cohesion: 0.50
 Nodes (4): dependencies, lib0@^0.2.121, y-protocols@^1.0.7, lib0
 
 ## Knowledge Gaps
-- **9 isolated node(s):** `config:best-practices`, `Root DOM Element (#root)`, `y-convex/convex.config`, `Y.Doc`, `Package Rename (@nucleus48/y-convex to y-convex)` (+4 more)
+- **9 isolated node(s):** `config:best-practices`, `y-convex/convex.config`, `Y.Doc`, `Package Rename (@nucleus48/y-convex to y-convex)`, `CRDT (Conflict-free Replicated Data Type)` (+4 more)
   These have ≤1 connection - possible missing edges or undocumented components. (Counts symbols only; 365 node(s) total have ≤1 connection when file, concept and rationale nodes are included.)
 - **19 thin communities (<3 nodes) omitted from report** — run `graphify query` to explore isolated nodes.
 
@@ -298,7 +298,7 @@ _Questions this graph is uniquely positioned to answer:_
   _High betweenness centrality (0.165) - this node is a cross-community bridge._
 - **Are the 14 inferred relationships involving `ConvexProvider` (e.g. with `Project Meta` and `2. Incremental Live Sync (`pull` query)`) actually correct?**
   _`ConvexProvider` has 14 INFERRED edges - model-reasoned connections that need verification._
-- **What connects `config:best-practices`, `Root DOM Element (#root)`, `y-convex/convex.config` to the rest of the system?**
+- **What connects `config:best-practices`, `y-convex/convex.config`, `Y.Doc` to the rest of the system?**
   _9 weakly-connected nodes found - possible documentation gaps or missing edges._
 - **Should `Root TypeScript Config` be split into smaller, more focused modules?**
   _Cohesion score 0.058823529411764705 - nodes in this community are weakly interconnected._
