@@ -119,6 +119,9 @@
   "peerDependenciesMeta": {
     "yjs": {
       "optional": true
+    },
+    "react": {
+      "optional": true
     }
   },
   "release": {

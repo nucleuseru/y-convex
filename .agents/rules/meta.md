@@ -9,7 +9,8 @@ This project is a packaged Convex component (`y-convex`) with an example app. Al
 - **Package Manager**: pnpm
 - **Runtime Environment**: Node.js (`>=24`, `.node-version`)
 - **Project Layout**:
-  - `src/component/` — Convex component (`convex.config.ts`, `schema.ts`, `lib.ts`, `awareness.ts`, `versions.ts`, `utils.ts`, `_generated/`)
+  - `src/component/` — Convex component (`convex.config.ts`, `schema.ts`, `lib.ts`, `awareness.ts`, `utils.ts`, `_generated/`)
+  - `src/shared.ts` — Shared Yjs byte/content helpers used across component, client, and provider
   - `src/client/` — App-facing backend helpers (`exposeApi`, `YConvex`, package root export `.`)
   - `src/provider/` — Framework-agnostic `ConvexProvider` (`ObservableV2`, export `./provider`)
   - `src/react/` — React hooks (`useYConvexProvider`, `useYConvexAwareness`, export `./react`)

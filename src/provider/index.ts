@@ -1,5 +1,5 @@
 import type { FunctionArgs, FunctionReference, FunctionReturnType } from "convex/server";
-import type { GenericId } from "convex/values";
+import * as decoding from "lib0/decoding";
 import { ObservableV2 } from "lib0/observable";
 import {
   Awareness,
@@ -8,6 +8,8 @@ import {
   removeAwarenessStates,
 } from "y-protocols/awareness";
 import * as Y from "yjs";
+
+import { hasUpdateContent, toArrayBuffer } from "../shared";
 
 export type ConnectionStatus = "connecting" | "connected" | "disconnected";
 
@@ -18,7 +20,6 @@ export interface YConvexInitResult {
   serverStateVector: ArrayBuffer;
   latestSeq: number;
   snapshotGeneration: number;
-  gcDisabled: boolean;
 }
 
 export interface YConvexPushResult {
@@ -50,14 +51,7 @@ export interface YConvexSyncApi {
   push: FunctionReference<
     "mutation",
     "public",
-    { docId: string; update: ArrayBuffer; encoding?: "v1" | "v2" },
-    YConvexPushResult
-  >;
-  generateUploadUrl?: FunctionReference<"mutation", "public", { docId: string }, string>;
-  pushLarge?: FunctionReference<
-    "action",
-    "public",
-    { docId: string; storageId: GenericId<"_storage">; encoding?: "v1" | "v2" },
+    { docId: string; update: ArrayBuffer },
     YConvexPushResult
   >;
   pull: FunctionReference<
@@ -122,12 +116,8 @@ export type ConvexProviderClient = ConvexReactLikeClient | ConvexBrowserLikeClie
 
 export type ConvexProviderEvents = {
   sync: (isSynced: boolean) => void;
-  synced: (event: { state: boolean }) => void;
   status: (event: { status: ConnectionStatus }) => void;
-  unsyncedChanges: (event: { count: number; hasUnsyncedChanges: boolean }) => void;
   "connection-error": (error: Error) => void;
-  awareness: (states: Map<number, Record<string, unknown>>) => void;
-  "subdoc-provider": (event: { guid: string; subdoc: Y.Doc; provider: ConvexProvider }) => void;
 };
 
 export interface ConvexProviderOptions {
@@ -136,7 +126,7 @@ export interface ConvexProviderOptions {
   /**
    * Awareness configuration:
    * - `true` (default): create an `Awareness` instance and sync it if awareness API endpoints exist.
-   * - `false`: create a local-only `Awareness` instance without syncing awareness to Convex.
+   * - `false`: create a local-only `Awareness` instance without syncing awareness to Convex or BroadcastChannel.
    * - `Awareness`: reuse an existing `Awareness` instance and sync it if awareness API endpoints exist.
    */
   awareness?: boolean | Awareness;
@@ -156,43 +146,38 @@ export interface ConvexProviderOptions {
   disableBc?: boolean;
   /** BroadcastChannel name prefix (default: "y-convex"). */
   bcChannelPrefix?: string;
-  /** Automatically sync loaded Yjs subdocuments (default: true). */
-  subdocs?: boolean;
-  /** Custom docId mapper for subdocuments (default: `${parentDocId}:${subdoc.guid}`). */
-  subdocId?: (parentDocId: string, subdoc: Y.Doc) => string;
   /** Maximum exponential backoff delay in ms for retrying failed sync/push calls (default: 10_000). */
   maxRetryDelayMs?: number;
-  /** Byte threshold above which outbound updates are V2-encoded before pushing (default: 16 KiB). */
-  v2EncodeThresholdBytes?: number;
-  /** Byte threshold above which V2 outbound updates are uploaded to Convex Storage via `pushLarge` (default: 512 KiB). */
-  maxInlinePushBytes?: number;
-  /** Custom fetch implementation for downloading offloaded snapshots and uploading large pushes. */
+  /** Custom fetch implementation for downloading offloaded snapshots. */
   fetch?: typeof globalThis.fetch;
 }
 
 type BroadcastMessage =
   | { type: "sync"; update: Uint8Array }
   | { type: "sync-request"; stateVector: Uint8Array }
-  | { type: "awareness"; update: Uint8Array };
-
-function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
-  const copy = new Uint8Array(bytes.byteLength);
-  copy.set(bytes);
-  return copy.buffer;
-}
-
-function hasUpdateContent(update: Uint8Array): boolean {
-  if (update.byteLength === 0) return false;
-  const decoded = Y.decodeUpdate(update);
-  if (decoded.structs.length > 0) return true;
-  for (const items of decoded.ds.clients.values()) {
-    if (items.length > 0) return true;
-  }
-  return false;
-}
+  | { type: "awareness"; update: Uint8Array }
+  | { type: "awareness-remove"; clientId: number };
 
 function toError(err: unknown): Error {
   return err instanceof Error ? err : new Error(String(err));
+}
+
+function readAwarenessClock(update: Uint8Array, expectedClientId: number): number | undefined {
+  try {
+    const decoder = decoding.createDecoder(update);
+    const len = decoding.readVarUint(decoder);
+    for (let i = 0; i < len; i++) {
+      const clientId = decoding.readVarUint(decoder);
+      const clock = decoding.readVarUint(decoder);
+      decoding.readVarString(decoder);
+      if (clientId === expectedClientId) {
+        return clock;
+      }
+    }
+  } catch {
+    return undefined;
+  }
+  return undefined;
 }
 
 function subscribeToQuery<Query extends FunctionReference<"query">>(
@@ -203,27 +188,69 @@ function subscribeToQuery<Query extends FunctionReference<"query">>(
   onError: (error: Error) => void,
 ): () => void {
   if ("watchQuery" in client) {
+    let active = true;
     const watch = client.watchQuery(query, args);
     const read = () => {
+      if (!active) return;
       try {
         const result = watch.localQueryResult();
-        if (result !== undefined) {
+        if (result !== undefined && active) {
           onResult(result);
         }
       } catch (err) {
-        onError(toError(err));
+        if (active) {
+          onError(toError(err));
+        }
       }
     };
-    const unsubscribe = watch.onUpdate(read);
-    read();
+    const rawUnsubscribe = watch.onUpdate(read);
+    const unsubscribe = () => {
+      if (!active) return;
+      active = false;
+      rawUnsubscribe();
+    };
+    // Deliver any cached result asynchronously so callers store `unsubscribe` before
+    // any re-entrant resync or cursor-advance resubscription runs.
+    queueMicrotask(read);
     return unsubscribe;
   }
 
-  return client.onUpdate(query, args, onResult, onError);
+  let initialized = false;
+  let active = true;
+  const rawUnsubscribe = client.onUpdate(
+    query,
+    args,
+    (result) => {
+      if (!active) return;
+      if (!initialized) {
+        queueMicrotask(() => {
+          if (active) onResult(result);
+        });
+        return;
+      }
+      onResult(result);
+    },
+    (err) => {
+      if (!active) return;
+      if (!initialized) {
+        queueMicrotask(() => {
+          if (active) onError(toError(err));
+        });
+        return;
+      }
+      onError(toError(err));
+    },
+  );
+  initialized = true;
+  return () => {
+    if (!active) return;
+    active = false;
+    rawUnsubscribe();
+  };
 }
 
 /**
- * Standard, framework-agnostic Yjs provider backed by Convex.
+ * Standard, framework-agnostic Yjs provider backed by Convex (modeled after `y-websocket`).
  *
  * Compatible with `ConvexClient` (vanilla JS, Vue, Svelte, Solid, Node),
  * `ConvexReactClient`, and Yjs editor bindings (Tiptap, ProseMirror,
@@ -233,11 +260,11 @@ export class ConvexProvider extends ObservableV2<ConvexProviderEvents> {
   public readonly doc: Y.Doc;
   public readonly docId: string;
   public readonly awareness: Awareness;
-  public readonly subdocs: Map<string, ConvexProvider> = new Map();
 
   private readonly client: ConvexProviderClient;
   private readonly api: YConvexSyncApi;
   private readonly ownsAwareness: boolean;
+  private readonly awarenessEnabled: boolean;
   private readonly syncAwarenessEnabled: boolean;
   private readonly readOnly: boolean;
   private readonly awarenessWriteInReadOnly: boolean;
@@ -247,33 +274,31 @@ export class ConvexProvider extends ObservableV2<ConvexProviderEvents> {
   private readonly cursorAdvanceBatchSize: number;
   private readonly disableBc: boolean;
   private readonly bcChannelPrefix: string;
-  private readonly syncSubdocs: boolean;
-  private readonly mapSubdocId: (parentDocId: string, subdoc: Y.Doc) => string;
   private readonly maxRetryDelayMs: number;
-  private readonly v2EncodeThresholdBytes: number;
-  private readonly maxInlinePushBytes: number;
   private readonly fetchFn: typeof globalThis.fetch | undefined;
 
   private connectionStatus: ConnectionStatus = "disconnected";
   private syncedState = false;
+  private initialSyncComplete = false;
+  private pullHasError = false;
   private whenSyncedPromise: Promise<void>;
   private resolveWhenSynced: (() => void) | undefined;
-  private readonly waitForSyncRejecters: Set<(error: Error) => void> = new Set();
   private shouldConnect = false;
   private destroyed = false;
   private syncAttemptId = 0;
+  private syncInProgressPromise: Promise<void> | undefined;
+  private needsInitialPush: boolean;
 
   private subscribedAfterSeq = 0;
   private appliedSeq = 0;
   private snapshotGeneration = 0;
 
   private pendingUpdates: Uint8Array[] = [];
-  private inFlightUpdateCount = 0;
-  private lastEmittedUnsyncedCount = 0;
   private flushTimer: ReturnType<typeof setTimeout> | undefined;
   private retryTimer: ReturnType<typeof setTimeout> | undefined;
   private retryAttempt = 0;
   private flushingPromise: Promise<void> | undefined;
+  private lastFlushFailed = false;
 
   private unsubscribePull: (() => void) | undefined;
   private unsubscribeAwareness: (() => void) | undefined;
@@ -281,7 +306,10 @@ export class ConvexProvider extends ObservableV2<ConvexProviderEvents> {
   private awarenessThrottleTimer: ReturnType<typeof setTimeout> | undefined;
   private awarenessHeartbeatTimer: ReturnType<typeof setInterval> | undefined;
   private awarenessDirty = false;
-  private remoteAwarenessClients: Set<number> = new Set();
+  private awarenessPushInFlight = false;
+  private hasPushedAwareness = false;
+  private convexAwarenessUpdatedAt = new Map<number, number>();
+  private convexAwarenessClocks = new Map<number, number>();
 
   private bc: BroadcastChannel | undefined;
 
@@ -307,7 +335,8 @@ export class ConvexProvider extends ObservableV2<ConvexProviderEvents> {
     }
 
     const hasAwarenessApi = Boolean(api.pushAwareness && api.pullAwareness);
-    this.syncAwarenessEnabled = options.awareness !== false && hasAwarenessApi;
+    this.awarenessEnabled = options.awareness !== false;
+    this.syncAwarenessEnabled = this.awarenessEnabled && hasAwarenessApi;
     this.readOnly = options.readOnly ?? false;
     this.awarenessWriteInReadOnly = options.awarenessWriteInReadOnly ?? false;
     this.batchIntervalMs = Math.max(0, options.batchIntervalMs ?? 50);
@@ -316,23 +345,21 @@ export class ConvexProvider extends ObservableV2<ConvexProviderEvents> {
     this.cursorAdvanceBatchSize = Math.max(1, options.cursorAdvanceBatchSize ?? 20);
     this.disableBc = options.disableBc ?? false;
     this.bcChannelPrefix = options.bcChannelPrefix ?? "y-convex";
-    this.syncSubdocs = options.subdocs ?? true;
-    this.mapSubdocId = options.subdocId ?? ((parentId, subdoc) => `${parentId}:${subdoc.guid}`);
     this.maxRetryDelayMs = Math.max(1_000, options.maxRetryDelayMs ?? 10_000);
-    this.v2EncodeThresholdBytes = Math.max(0, options.v2EncodeThresholdBytes ?? 16 * 1024);
-    this.maxInlinePushBytes = Math.max(1_024, options.maxInlinePushBytes ?? 512 * 1024);
     this.fetchFn = options.fetch ?? globalThis.fetch;
+
+    // Only compute a pre-sync local diff if the Y.Doc already contained data before this
+    // provider attached (e.g. pre-seeded or loaded offline). Subsequent edits are captured
+    // incrementally by handleDocUpdate so DeleteSets from the server are never echoed back.
+    this.needsInitialPush = !this.readOnly && hasUpdateContent(Y.encodeStateAsUpdate(doc));
 
     this.whenSyncedPromise = new Promise<void>((resolve) => {
       this.resolveWhenSynced = resolve;
     });
 
     this.doc.on("update", this.handleDocUpdate);
+    this.doc.on("destroy", this.handleDocDestroy);
     this.awareness.on("update", this.handleAwarenessUpdate);
-
-    if (this.syncSubdocs) {
-      this.doc.on("subdocs", this.handleSubdocs);
-    }
 
     if (options.connect ?? true) {
       this.connect();
@@ -347,83 +374,12 @@ export class ConvexProvider extends ObservableV2<ConvexProviderEvents> {
     return this.syncedState;
   }
 
-  /** Compatibility alias for `synced` (used by some Tiptap/Hocuspocus integrations). */
-  get isSynced(): boolean {
-    return this.syncedState;
-  }
-
-  /** Compatibility alias for `doc` (used by some Tiptap/Hocuspocus integrations). */
-  get document(): Y.Doc {
-    return this.doc;
-  }
-
   /**
    * Promise that resolves when the provider reaches the synced state.
    * Resets to a fresh pending promise on `disconnect()` or `resync()`.
-   * Intentionally remains pending on `destroy()` to avoid unhandled rejections in React StrictMode.
-   * Use `waitForSync(signal)` when you want cancellation/destruction to reject.
    */
   get whenSynced(): Promise<void> {
     return this.whenSyncedPromise;
-  }
-
-  /** Number of queued or in-flight local updates not yet acknowledged by Convex. */
-  get unsyncedChanges(): number {
-    if (this.readOnly) return 0;
-    return this.pendingUpdates.length + this.inFlightUpdateCount;
-  }
-
-  /** Whether there are local edits not yet acknowledged by Convex. */
-  get hasUnsyncedChanges(): boolean {
-    return this.unsyncedChanges > 0;
-  }
-
-  /**
-   * Imperatively awaits synchronization, rejecting if `signal` aborts or if the
-   * provider is destroyed before syncing completes.
-   */
-  public waitForSync(signal?: AbortSignal): Promise<void> {
-    if (this.syncedState) {
-      return Promise.resolve();
-    }
-    if (this.destroyed) {
-      return Promise.reject(new Error("ConvexProvider was destroyed before sync"));
-    }
-    if (signal?.aborted) {
-      return Promise.reject(toError(signal.reason ?? new Error("waitForSync aborted")));
-    }
-
-    return new Promise<void>((resolve, reject) => {
-      const cleanup = () => {
-        this.off("sync", onSync);
-        this.waitForSyncRejecters.delete(onDestroy);
-        if (signal) {
-          signal.removeEventListener("abort", onAbort);
-        }
-      };
-
-      const onSync = (synced: boolean) => {
-        if (!synced) return;
-        cleanup();
-        resolve();
-      };
-
-      const onDestroy = (error: Error) => {
-        cleanup();
-        reject(error);
-      };
-
-      const onAbort = () => {
-        cleanup();
-        reject(toError(signal?.reason ?? new Error("waitForSync aborted")));
-      };
-
-      this.on("sync", onSync);
-      this.waitForSyncRejecters.add(onDestroy);
-      if (signal) {
-        signal.addEventListener("abort", onAbort, { once: true });
-      }
-    });
   }
 
   private setStatus(next: ConnectionStatus) {
@@ -444,14 +400,6 @@ export class ConvexProvider extends ObservableV2<ConvexProviderEvents> {
       });
     }
     this.emit("sync", [next]);
-    this.emit("synced", [{ state: next }]);
-  }
-
-  private emitUnsyncedChangesIfChanged(): void {
-    const count = this.unsyncedChanges;
-    if (count === this.lastEmittedUnsyncedCount) return;
-    this.lastEmittedUnsyncedCount = count;
-    this.emit("unsyncedChanges", [{ count, hasUnsyncedChanges: count > 0 }]);
   }
 
   public connect(): void {
@@ -461,42 +409,42 @@ export class ConvexProvider extends ObservableV2<ConvexProviderEvents> {
 
     this.setupBroadcastChannel();
     this.attachBrowserListeners();
-    this.attachLoadedSubdocs();
-
-    for (const child of this.subdocs.values()) {
-      child.connect();
-    }
-
+    this.setupAwarenessSync();
     void this.performSync();
   }
 
   public disconnect(): void {
     if (!this.shouldConnect && this.connectionStatus === "disconnected") return;
     this.shouldConnect = false;
+    this.initialSyncComplete = false;
+    this.pullHasError = false;
     this.syncAttemptId++;
+
+    if (
+      this.canBroadcastAwareness() &&
+      (this.hasPushedAwareness || this.hasLocalAwarenessClock())
+    ) {
+      this.broadcastMessage({ type: "awareness-remove", clientId: this.doc.clientID });
+    }
 
     this.clearTimers();
     this.teardownSubscriptions();
     this.teardownBroadcastChannel();
     this.detachBrowserListeners();
 
-    if (this.syncAwarenessEnabled && this.api.removeAwareness) {
+    if (this.hasPushedAwareness && this.canWriteAwareness() && this.api.removeAwareness) {
+      this.hasPushedAwareness = false;
       void this.client
         .mutation(this.api.removeAwareness, {
           docId: this.docId,
           clientId: this.doc.clientID,
         })
         .catch(() => undefined);
+    } else {
+      this.hasPushedAwareness = false;
     }
 
-    if (this.remoteAwarenessClients.size > 0) {
-      removeAwarenessStates(this.awareness, Array.from(this.remoteAwarenessClients), this);
-      this.remoteAwarenessClients.clear();
-    }
-
-    for (const child of this.subdocs.values()) {
-      child.disconnect();
-    }
+    this.clearRemoteAwarenessStates();
 
     this.setSynced(false);
     this.setStatus("disconnected");
@@ -504,9 +452,21 @@ export class ConvexProvider extends ObservableV2<ConvexProviderEvents> {
 
   public async resync(): Promise<void> {
     if (this.destroyed) return;
-    this.shouldConnect = true;
-    this.teardownPullSubscription();
-    this.setSynced(false);
+    if (!this.shouldConnect) {
+      this.shouldConnect = true;
+      this.retryAttempt = 0;
+      this.setupBroadcastChannel();
+      this.attachBrowserListeners();
+      this.setupAwarenessSync();
+    } else {
+      this.teardownPullSubscription();
+      this.initialSyncComplete = false;
+      this.pullHasError = false;
+      this.setSynced(false);
+      if (this.canWriteAwareness() && this.hasLocalAwarenessClock()) {
+        this.scheduleAwarenessPush();
+      }
+    }
     await this.performSync();
   }
 
@@ -516,7 +476,29 @@ export class ConvexProvider extends ObservableV2<ConvexProviderEvents> {
       this.flushTimer = undefined;
     }
 
-    if (this.readOnly || this.pendingUpdates.length === 0) {
+    if (this.readOnly || !this.shouldConnect || this.destroyed) {
+      if (this.flushingPromise) {
+        await this.flushingPromise;
+      }
+      return;
+    }
+
+    if (!this.initialSyncComplete) {
+      if (this.syncInProgressPromise) {
+        await this.syncInProgressPromise;
+      }
+      if (!this.initialSyncComplete || !this.shouldConnect || this.destroyed || this.readOnly) {
+        return;
+      }
+    }
+
+    // Cancel pending backoff timer when flushing explicitly or on new activity
+    if (this.retryTimer !== undefined) {
+      clearTimeout(this.retryTimer);
+      this.retryTimer = undefined;
+    }
+
+    if (this.pendingUpdates.length === 0) {
       if (this.flushingPromise) {
         await this.flushingPromise;
       }
@@ -525,54 +507,64 @@ export class ConvexProvider extends ObservableV2<ConvexProviderEvents> {
 
     if (this.flushingPromise) {
       await this.flushingPromise;
-      if (this.pendingUpdates.length > 0 && !this.destroyed) {
+      if (
+        !this.lastFlushFailed &&
+        this.pendingUpdates.length > 0 &&
+        this.shouldConnect &&
+        this.initialSyncComplete &&
+        !this.destroyed
+      ) {
         await this.flush();
       }
       return;
     }
 
     const run = async () => {
-      while (this.pendingUpdates.length > 0 && !this.destroyed) {
+      this.lastFlushFailed = false;
+      while (
+        this.pendingUpdates.length > 0 &&
+        this.shouldConnect &&
+        this.initialSyncComplete &&
+        !this.destroyed &&
+        !this.readOnly
+      ) {
         const batch = this.pendingUpdates;
         this.pendingUpdates = [];
-        this.inFlightUpdateCount = batch.length;
         const merged = batch.length === 1 ? batch[0] : Y.mergeUpdates(batch);
 
         if (!hasUpdateContent(merged)) {
-          this.inFlightUpdateCount = 0;
-          this.emitUnsyncedChangesIfChanged();
           continue;
         }
 
         try {
-          const { result, usedLargePush } = await this.sendUpdate(merged);
+          await this.client.mutation(this.api.push, {
+            docId: this.docId,
+            update: toArrayBuffer(merged),
+          });
           this.retryAttempt = 0;
-          this.inFlightUpdateCount = 0;
-          this.emitUnsyncedChangesIfChanged();
-
-          if (usedLargePush && result.inserted) {
-            if (result.seq === this.appliedSeq + 1) {
-              this.appliedSeq = result.seq;
-              this.subscribedAfterSeq = result.seq;
-              this.snapshotGeneration = result.snapshotGeneration;
-              if (this.shouldConnect && !this.destroyed) {
-                this.subscribePull();
-              }
-            }
-          } else if (result.seq > this.appliedSeq) {
-            this.appliedSeq = result.seq;
-          }
         } catch (err) {
           // Put failed batch back at the front so edits are never lost
           this.pendingUpdates = [merged, ...this.pendingUpdates];
-          this.inFlightUpdateCount = 0;
-          this.emitUnsyncedChangesIfChanged();
-          this.emit("connection-error", [toError(err)]);
-          this.scheduleRetry(() => {
-            void this.flush();
-          });
+          this.lastFlushFailed = true;
+          if (this.shouldConnect && !this.destroyed) {
+            this.setSynced(false);
+            this.emit("connection-error", [toError(err)]);
+            this.scheduleRetry(() => {
+              void this.flush();
+            });
+          }
           return;
         }
+      }
+
+      if (
+        this.pendingUpdates.length === 0 &&
+        !this.pullHasError &&
+        this.shouldConnect &&
+        this.initialSyncComplete &&
+        !this.destroyed
+      ) {
+        this.setSynced(true);
       }
     };
 
@@ -590,162 +582,117 @@ export class ConvexProvider extends ObservableV2<ConvexProviderEvents> {
     this.destroyed = true;
 
     this.doc.off("update", this.handleDocUpdate);
+    this.doc.off("destroy", this.handleDocDestroy);
     this.awareness.off("update", this.handleAwarenessUpdate);
-    if (this.syncSubdocs) {
-      this.doc.off("subdocs", this.handleSubdocs);
-    }
 
     this.disconnect();
-
-    for (const child of this.subdocs.values()) {
-      child.destroy();
-    }
-    this.subdocs.clear();
 
     if (this.ownsAwareness) {
       removeAwarenessStates(this.awareness, [this.doc.clientID], this);
       this.awareness.destroy();
     }
 
-    const destroyError = new Error("ConvexProvider was destroyed before sync");
-    for (const rejectWaiter of Array.from(this.waitForSyncRejecters)) {
-      rejectWaiter(destroyError);
-    }
-    this.waitForSyncRejecters.clear();
-
     super.destroy();
-  }
-
-  private async sendUpdate(
-    mergedV1: Uint8Array,
-  ): Promise<{ result: YConvexPushResult; usedLargePush: boolean }> {
-    if (mergedV1.byteLength < this.v2EncodeThresholdBytes) {
-      const result = await this.client.mutation(this.api.push, {
-        docId: this.docId,
-        update: toArrayBuffer(mergedV1),
-      });
-      return { result, usedLargePush: false };
-    }
-
-    const v2Bytes = Y.convertUpdateFormatV1ToV2(mergedV1);
-    if (v2Bytes.byteLength <= this.maxInlinePushBytes) {
-      const result = await this.client.mutation(this.api.push, {
-        docId: this.docId,
-        update: toArrayBuffer(v2Bytes),
-        encoding: "v2",
-      });
-      return { result, usedLargePush: false };
-    }
-
-    if (this.api.generateUploadUrl && this.api.pushLarge) {
-      if (!this.fetchFn) {
-        throw new Error(
-          "ConvexProvider requires a `fetch` implementation to upload large Yjs updates",
-        );
-      }
-
-      const uploadUrl = await this.client.mutation(this.api.generateUploadUrl, {
-        docId: this.docId,
-      });
-      const response = await this.fetchFn(uploadUrl, {
-        method: "POST",
-        headers: { "Content-Type": "application/octet-stream" },
-        body: toArrayBuffer(v2Bytes),
-      });
-      if (!response.ok) {
-        throw new Error(`Failed to upload large Yjs update: HTTP ${response.status}`);
-      }
-      const json: unknown = await response.json();
-      const storageId =
-        json && typeof json === "object" && "storageId" in json ? json.storageId : undefined;
-      if (typeof storageId !== "string" || storageId.length === 0) {
-        throw new Error("Large update upload did not return a valid storageId");
-      }
-
-      const result = await this.client.action(this.api.pushLarge, {
-        docId: this.docId,
-        // Convex storage upload endpoint returns a valid Id<"_storage"> string
-        // oxlint-disable-next-line typescript/no-unsafe-type-assertion
-        storageId: storageId as GenericId<"_storage">,
-        encoding: "v2",
-      });
-      return { result, usedLargePush: true };
-    }
-
-    const result = await this.client.mutation(this.api.push, {
-      docId: this.docId,
-      update: toArrayBuffer(v2Bytes),
-      encoding: "v2",
-    });
-    return { result, usedLargePush: false };
   }
 
   private async performSync(): Promise<void> {
     if (this.destroyed || !this.shouldConnect) return;
 
+    if (this.retryTimer !== undefined) {
+      clearTimeout(this.retryTimer);
+      this.retryTimer = undefined;
+    }
+    if (this.flushTimer !== undefined) {
+      clearTimeout(this.flushTimer);
+      this.flushTimer = undefined;
+    }
+
     const attempt = ++this.syncAttemptId;
+    this.initialSyncComplete = false;
+    this.pullHasError = false;
     this.setStatus("connecting");
 
-    try {
-      const stateVector = Y.encodeStateVector(this.doc);
-      const result = await this.client.action(this.api.init, {
-        docId: this.docId,
-        stateVector: toArrayBuffer(stateVector),
-      });
+    const run = async () => {
+      try {
+        const stateVector = Y.encodeStateVector(this.doc);
+        const result = await this.client.action(this.api.init, {
+          docId: this.docId,
+          stateVector: toArrayBuffer(stateVector),
+        });
 
-      if (attempt !== this.syncAttemptId || !this.shouldConnect || this.destroyed) {
-        return;
-      }
+        if (attempt !== this.syncAttemptId || !this.shouldConnect || this.destroyed) {
+          return;
+        }
 
-      const initialBytes = await this.resolveInitPayload(result);
+        const initialBytes = await this.resolveInitPayload(result);
 
-      if (attempt !== this.syncAttemptId || !this.shouldConnect || this.destroyed) {
-        return;
-      }
+        if (attempt !== this.syncAttemptId || !this.shouldConnect || this.destroyed) {
+          return;
+        }
 
-      if (initialBytes.byteLength > 0) {
-        if (result.updateEncoding === "v2") {
-          Y.applyUpdateV2(this.doc, initialBytes, this);
+        // Compute pre-existing local diff BEFORE applying initialBytes so deletions received
+        // from the server are never echoed back as local pushes.
+        if (!this.readOnly && this.needsInitialPush) {
+          const localDiff = Y.encodeStateAsUpdate(
+            this.doc,
+            new Uint8Array(result.serverStateVector),
+          );
+          if (hasUpdateContent(localDiff)) {
+            this.pendingUpdates.unshift(localDiff);
+          }
+          this.needsInitialPush = false;
+        }
+
+        if (initialBytes.byteLength > 0) {
+          if (result.updateEncoding === "v2") {
+            Y.applyUpdateV2(this.doc, initialBytes, this);
+          } else {
+            Y.applyUpdate(this.doc, initialBytes, this);
+          }
+        }
+
+        this.subscribedAfterSeq = result.latestSeq;
+        this.appliedSeq = result.latestSeq;
+        this.snapshotGeneration = result.snapshotGeneration;
+        this.retryAttempt = 0;
+        this.initialSyncComplete = true;
+
+        this.subscribePull();
+        this.setStatus("connected");
+
+        if (!this.readOnly && this.pendingUpdates.length > 0) {
+          await this.flush();
+          if (attempt !== this.syncAttemptId || !this.shouldConnect || this.destroyed) {
+            return;
+          }
+          if (this.pendingUpdates.length === 0 && !this.lastFlushFailed && !this.pullHasError) {
+            this.setSynced(true);
+          }
         } else {
-          Y.applyUpdate(this.doc, initialBytes, this);
+          this.setSynced(true);
         }
-      }
-
-      this.subscribedAfterSeq = result.latestSeq;
-      this.appliedSeq = result.latestSeq;
-      this.snapshotGeneration = result.snapshotGeneration;
-      this.retryAttempt = 0;
-
-      if (!this.readOnly) {
-        const localDiff = Y.encodeStateAsUpdate(this.doc, new Uint8Array(result.serverStateVector));
-        if (hasUpdateContent(localDiff)) {
-          this.pendingUpdates.unshift(localDiff);
-          this.emitUnsyncedChangesIfChanged();
+      } catch (err) {
+        if (attempt !== this.syncAttemptId || !this.shouldConnect || this.destroyed) {
+          return;
         }
+        this.emit("connection-error", [toError(err)]);
+        this.setSynced(false);
+        this.setStatus("disconnected");
+        this.scheduleRetry(() => {
+          if (this.shouldConnect && !this.destroyed) {
+            void this.performSync();
+          }
+        });
       }
+    };
 
-      this.subscribePull();
-      this.setupAwarenessSync();
-
-      this.setStatus("connected");
-      this.setSynced(true);
-
-      if (!this.readOnly && this.pendingUpdates.length > 0) {
-        await this.flush();
+    const promise = run().finally(() => {
+      if (this.syncInProgressPromise === promise) {
+        this.syncInProgressPromise = undefined;
       }
-    } catch (err) {
-      if (attempt !== this.syncAttemptId || !this.shouldConnect || this.destroyed) {
-        return;
-      }
-      this.emit("connection-error", [toError(err)]);
-      this.setSynced(false);
-      this.setStatus("disconnected");
-      this.scheduleRetry(() => {
-        if (this.shouldConnect && !this.destroyed) {
-          void this.performSync();
-        }
-      });
-    }
+    });
+    this.syncInProgressPromise = promise;
+    await promise;
   }
 
   private async resolveInitPayload(result: YConvexInitResult): Promise<Uint8Array> {
@@ -781,6 +728,7 @@ export class ConvexProvider extends ObservableV2<ConvexProviderEvents> {
       },
       (result) => {
         if (!this.shouldConnect || this.destroyed) return;
+        this.pullHasError = false;
 
         if (result.needsResync) {
           void this.resync();
@@ -792,10 +740,12 @@ export class ConvexProvider extends ObservableV2<ConvexProviderEvents> {
           Y.applyUpdate(this.doc, updateBytes, this);
         }
 
-        if (result.latestSeq > this.appliedSeq) {
-          this.appliedSeq = result.latestSeq;
-        }
+        this.appliedSeq = result.latestSeq;
         this.snapshotGeneration = result.snapshotGeneration;
+
+        if (this.pendingUpdates.length === 0 && !this.lastFlushFailed && this.initialSyncComplete) {
+          this.setSynced(true);
+        }
 
         if (this.appliedSeq - this.subscribedAfterSeq >= this.cursorAdvanceBatchSize) {
           this.subscribedAfterSeq = this.appliedSeq;
@@ -804,6 +754,8 @@ export class ConvexProvider extends ObservableV2<ConvexProviderEvents> {
       },
       (error) => {
         if (!this.shouldConnect || this.destroyed) return;
+        this.pullHasError = true;
+        this.setSynced(false);
         this.emit("connection-error", [error]);
       },
     );
@@ -824,6 +776,23 @@ export class ConvexProvider extends ObservableV2<ConvexProviderEvents> {
     }
   }
 
+  private clearRemoteAwarenessStates(): void {
+    const remoteIds: number[] = [];
+    for (const clientId of this.awareness.getStates().keys()) {
+      if (clientId !== this.doc.clientID) {
+        remoteIds.push(clientId);
+      }
+    }
+    if (remoteIds.length > 0) {
+      removeAwarenessStates(this.awareness, remoteIds, this);
+      for (const id of remoteIds) {
+        this.awareness.meta.delete(id);
+      }
+    }
+    this.convexAwarenessUpdatedAt.clear();
+    this.convexAwarenessClocks.clear();
+  }
+
   private setupAwarenessSync(): void {
     if (!this.syncAwarenessEnabled || !this.api.pullAwareness) return;
     if (this.unsubscribeAwareness) {
@@ -838,26 +807,57 @@ export class ConvexProvider extends ObservableV2<ConvexProviderEvents> {
       (rows) => {
         if (!this.shouldConnect || this.destroyed) return;
 
-        const seenRemote = new Set<number>();
+        const seenConvex = new Set<number>();
         for (const row of rows) {
           if (row.clientId === this.doc.clientID) continue;
-          seenRemote.add(row.clientId);
+          seenConvex.add(row.clientId);
+
+          if (this.convexAwarenessUpdatedAt.get(row.clientId) === row.updatedAt) {
+            continue;
+          }
+
           const bytes = new Uint8Array(row.update);
-          if (bytes.byteLength > 0) {
+          if (bytes.byteLength === 0) continue;
+
+          const rowClock = readAwarenessClock(bytes, row.clientId);
+          const prevConvexClock = this.convexAwarenessClocks.get(row.clientId);
+
+          // Reset stale clock metadata when a peer connects fresh or recreated its Awareness
+          // instance on the same doc.clientID (clock jumped backwards), while preserving
+          // newer clocks already delivered via BroadcastChannel.
+          if (
+            !this.awareness.states.has(row.clientId) ||
+            (prevConvexClock !== undefined && rowClock !== undefined && rowClock < prevConvexClock)
+          ) {
+            this.awareness.meta.delete(row.clientId);
+          }
+
+          try {
             applyAwarenessUpdate(this.awareness, bytes, this);
+          } catch (err) {
+            this.emit("connection-error", [toError(err)]);
+          }
+
+          this.convexAwarenessUpdatedAt.set(row.clientId, row.updatedAt);
+          if (rowClock !== undefined) {
+            this.convexAwarenessClocks.set(row.clientId, rowClock);
           }
         }
 
         const removed: number[] = [];
-        for (const prevId of this.remoteAwarenessClients) {
-          if (!seenRemote.has(prevId)) {
+        for (const prevId of Array.from(this.convexAwarenessUpdatedAt.keys())) {
+          if (!seenConvex.has(prevId)) {
+            this.convexAwarenessUpdatedAt.delete(prevId);
+            this.convexAwarenessClocks.delete(prevId);
             removed.push(prevId);
           }
         }
         if (removed.length > 0) {
           removeAwarenessStates(this.awareness, removed, this);
+          for (const id of removed) {
+            this.awareness.meta.delete(id);
+          }
         }
-        this.remoteAwarenessClients = seenRemote;
       },
       (error) => {
         if (!this.shouldConnect || this.destroyed) return;
@@ -865,8 +865,8 @@ export class ConvexProvider extends ObservableV2<ConvexProviderEvents> {
       },
     );
 
-    if (this.canWriteAwareness() && this.awareness.getLocalState() !== null) {
-      void this.pushLocalAwareness();
+    if (this.canWriteAwareness() && this.hasLocalAwarenessClock()) {
+      this.scheduleAwarenessPush();
     }
 
     if (this.awarenessHeartbeatTimer !== undefined) {
@@ -877,11 +877,26 @@ export class ConvexProvider extends ObservableV2<ConvexProviderEvents> {
         this.shouldConnect &&
         !this.destroyed &&
         this.canWriteAwareness() &&
-        this.awareness.getLocalState() !== null
+        this.hasLocalAwarenessClock()
       ) {
-        void this.pushLocalAwareness();
+        // Re-setting the same local state increments y-protocols' clock without emitting
+        // "change", keeping both Convex TTL and remote peers' 30s timeout alive.
+        this.awareness.setLocalState(this.awareness.getLocalState());
       }
     }, this.awarenessHeartbeatMs);
+  }
+
+  private hasLocalAwarenessClock(): boolean {
+    return (
+      this.awareness.getLocalState() !== null &&
+      (this.awareness.meta.get(this.doc.clientID)?.clock ?? 0) > 0
+    );
+  }
+
+  private canBroadcastAwareness(): boolean {
+    if (!this.awarenessEnabled) return false;
+    if (this.readOnly && !this.awarenessWriteInReadOnly) return false;
+    return true;
   }
 
   private canWriteAwareness(): boolean {
@@ -894,54 +909,94 @@ export class ConvexProvider extends ObservableV2<ConvexProviderEvents> {
     if (!this.canWriteAwareness() || !this.shouldConnect || this.destroyed) {
       return;
     }
-    this.awarenessDirty = true;
-    if (this.awarenessThrottleTimer !== undefined) return;
-
-    this.awarenessThrottleTimer = setTimeout(() => {
-      this.awarenessThrottleTimer = undefined;
-      if (this.awarenessDirty) {
-        this.awarenessDirty = false;
-        void this.pushLocalAwareness();
-      }
-    }, this.awarenessThrottleMs);
-  }
-
-  private async pushLocalAwareness(): Promise<void> {
-    if (!this.canWriteAwareness() || !this.api.pushAwareness) return;
-    const localState = this.awareness.getLocalState();
-    if (localState === null) {
-      if (this.api.removeAwareness) {
-        await this.client
-          .mutation(this.api.removeAwareness, {
-            docId: this.docId,
-            clientId: this.doc.clientID,
-          })
-          .catch((err) => this.emit("connection-error", [toError(err)]));
-      }
+    // Leading + trailing throttle serialized so at most one awareness mutation is in flight.
+    if (this.awarenessThrottleTimer === undefined && !this.awarenessPushInFlight) {
+      this.awarenessDirty = false;
+      this.awarenessThrottleTimer = setTimeout(() => {
+        this.awarenessThrottleTimer = undefined;
+        if (
+          this.awarenessDirty &&
+          !this.awarenessPushInFlight &&
+          this.shouldConnect &&
+          !this.destroyed
+        ) {
+          this.awarenessDirty = false;
+          void this.pushLocalAwareness();
+        }
+      }, this.awarenessThrottleMs);
+      void this.pushLocalAwareness();
       return;
     }
 
-    const encoded = encodeAwarenessUpdate(this.awareness, [this.doc.clientID]);
-    await this.client
-      .mutation(this.api.pushAwareness, {
+    this.awarenessDirty = true;
+  }
+
+  private async pushLocalAwareness(): Promise<void> {
+    if (
+      !this.canWriteAwareness() ||
+      !this.api.pushAwareness ||
+      !this.shouldConnect ||
+      this.destroyed ||
+      this.awarenessPushInFlight
+    ) {
+      return;
+    }
+
+    this.awarenessPushInFlight = true;
+    try {
+      const localState = this.awareness.getLocalState();
+      if (localState === null) {
+        if (this.hasPushedAwareness && this.api.removeAwareness) {
+          this.hasPushedAwareness = false;
+          await this.client.mutation(this.api.removeAwareness, {
+            docId: this.docId,
+            clientId: this.doc.clientID,
+          });
+        }
+        return;
+      }
+
+      if ((this.awareness.meta.get(this.doc.clientID)?.clock ?? 0) === 0) {
+        return;
+      }
+
+      const encoded = encodeAwarenessUpdate(this.awareness, [this.doc.clientID]);
+      this.hasPushedAwareness = true;
+      await this.client.mutation(this.api.pushAwareness, {
         docId: this.docId,
         clientId: this.doc.clientID,
         update: toArrayBuffer(encoded),
-      })
-      .catch((err) => this.emit("connection-error", [toError(err)]));
+      });
+    } catch (err) {
+      if (this.shouldConnect && !this.destroyed) {
+        this.emit("connection-error", [toError(err)]);
+      }
+    } finally {
+      this.awarenessPushInFlight = false;
+      if (
+        this.awarenessDirty &&
+        this.awarenessThrottleTimer === undefined &&
+        this.shouldConnect &&
+        !this.destroyed
+      ) {
+        this.awarenessDirty = false;
+        void this.pushLocalAwareness();
+      }
+    }
   }
 
+  private readonly handleDocDestroy = (): void => {
+    this.destroy();
+  };
+
   private readonly handleDocUpdate = (update: Uint8Array, origin: unknown): void => {
-    if (origin === this || this.destroyed) return;
+    if (origin === this || this.destroyed || this.readOnly) return;
 
     this.broadcastMessage({ type: "sync", update });
 
-    if (this.readOnly) return;
-
     this.pendingUpdates.push(update);
-    this.emitUnsyncedChangesIfChanged();
 
-    if (!this.syncedState || !this.shouldConnect) return;
+    if (!this.initialSyncComplete || !this.shouldConnect) return;
 
     if (this.batchIntervalMs === 0) {
       void this.flush();
@@ -960,93 +1015,40 @@ export class ConvexProvider extends ObservableV2<ConvexProviderEvents> {
     { added, updated, removed }: { added: number[]; updated: number[]; removed: number[] },
     origin: unknown,
   ): void => {
-    this.emit("awareness", [this.awareness.getStates() as Map<number, Record<string, unknown>>]);
+    if (origin === this || this.destroyed || !this.awarenessEnabled) return;
 
-    if (origin === this || this.destroyed) return;
+    const localClientId = this.doc.clientID;
+    const localChanged =
+      added.includes(localClientId) ||
+      updated.includes(localClientId) ||
+      removed.includes(localClientId);
+    if (!localChanged) return;
 
-    const changedClients = [...added, ...updated, ...removed];
-    if (changedClients.length === 0) return;
-
-    const encoded = encodeAwarenessUpdate(this.awareness, changedClients);
-    this.broadcastMessage({ type: "awareness", update: encoded });
-
-    if (changedClients.includes(this.doc.clientID)) {
-      if (this.awareness.getLocalState() === null) {
-        if (this.syncAwarenessEnabled && this.api.removeAwareness && this.shouldConnect) {
-          void this.client
-            .mutation(this.api.removeAwareness, {
-              docId: this.docId,
-              clientId: this.doc.clientID,
-            })
-            .catch(() => undefined);
+    if (this.awareness.getLocalState() === null) {
+      if (this.canBroadcastAwareness()) {
+        this.broadcastMessage({ type: "awareness-remove", clientId: localClientId });
+      }
+      if (this.hasPushedAwareness && this.canWriteAwareness() && this.shouldConnect) {
+        if (this.awarenessThrottleTimer !== undefined) {
+          clearTimeout(this.awarenessThrottleTimer);
+          this.awarenessThrottleTimer = undefined;
         }
-      } else {
-        this.scheduleAwarenessPush();
+        if (this.awarenessPushInFlight) {
+          this.awarenessDirty = true;
+        } else {
+          void this.pushLocalAwareness();
+        }
       }
+      return;
     }
+
+    if (this.canBroadcastAwareness() && this.hasLocalAwarenessClock()) {
+      const encoded = encodeAwarenessUpdate(this.awareness, [localClientId]);
+      this.broadcastMessage({ type: "awareness", update: encoded });
+    }
+
+    this.scheduleAwarenessPush();
   };
-
-  private readonly handleSubdocs = ({
-    added,
-    removed,
-    loaded,
-  }: {
-    added: Set<Y.Doc>;
-    removed: Set<Y.Doc>;
-    loaded: Set<Y.Doc>;
-  }): void => {
-    for (const subdoc of removed) {
-      const existing = this.subdocs.get(subdoc.guid);
-      if (existing) {
-        existing.destroy();
-        this.subdocs.delete(subdoc.guid);
-      }
-    }
-
-    for (const subdoc of added) {
-      if (subdoc.shouldLoad) {
-        this.attachSubdoc(subdoc);
-      }
-    }
-
-    for (const subdoc of loaded) {
-      this.attachSubdoc(subdoc);
-    }
-  };
-
-  private attachLoadedSubdocs(): void {
-    if (!this.syncSubdocs) return;
-    for (const subdoc of this.doc.subdocs) {
-      if (subdoc.shouldLoad) {
-        this.attachSubdoc(subdoc);
-      }
-    }
-  }
-
-  private attachSubdoc(subdoc: Y.Doc): void {
-    if (this.subdocs.has(subdoc.guid) || this.destroyed) return;
-    const childDocId = this.mapSubdocId(this.docId, subdoc);
-    const childProvider = new ConvexProvider(this.client, this.api, childDocId, subdoc, {
-      connect: this.shouldConnect,
-      awareness: this.syncAwarenessEnabled,
-      readOnly: this.readOnly,
-      awarenessWriteInReadOnly: this.awarenessWriteInReadOnly,
-      batchIntervalMs: this.batchIntervalMs,
-      awarenessThrottleMs: this.awarenessThrottleMs,
-      awarenessHeartbeatMs: this.awarenessHeartbeatMs,
-      cursorAdvanceBatchSize: this.cursorAdvanceBatchSize,
-      disableBc: this.disableBc,
-      bcChannelPrefix: this.bcChannelPrefix,
-      subdocs: this.syncSubdocs,
-      subdocId: this.mapSubdocId,
-      maxRetryDelayMs: this.maxRetryDelayMs,
-      v2EncodeThresholdBytes: this.v2EncodeThresholdBytes,
-      maxInlinePushBytes: this.maxInlinePushBytes,
-      fetch: this.fetchFn,
-    });
-    this.subdocs.set(subdoc.guid, childProvider);
-    this.emit("subdoc-provider", [{ guid: subdoc.guid, subdoc, provider: childProvider }]);
-  }
 
   private setupBroadcastChannel(): void {
     if (this.disableBc || typeof globalThis.BroadcastChannel !== "function" || this.bc) {
@@ -1055,30 +1057,53 @@ export class ConvexProvider extends ObservableV2<ConvexProviderEvents> {
 
     const channel = new globalThis.BroadcastChannel(`${this.bcChannelPrefix}:${this.docId}`);
     channel.addEventListener("message", (event: MessageEvent<BroadcastMessage>) => {
-      if (this.destroyed) return;
+      if (this.destroyed || !this.shouldConnect) return;
       const msg = event.data;
       if (!msg || typeof msg !== "object") return;
 
       if (msg.type === "sync" && msg.update) {
         const bytes = new Uint8Array(msg.update);
         if (bytes.byteLength > 0) {
-          Y.applyUpdate(this.doc, bytes, this);
+          try {
+            Y.applyUpdate(this.doc, bytes, this);
+          } catch {
+            // Ignore malformed cross-tab payloads
+          }
         }
       } else if (msg.type === "sync-request" && msg.stateVector) {
-        const remoteSv = new Uint8Array(msg.stateVector);
-        const diff = Y.encodeStateAsUpdate(this.doc, remoteSv);
-        if (hasUpdateContent(diff)) {
-          this.broadcastMessage({ type: "sync", update: diff });
+        if (!this.readOnly) {
+          try {
+            const remoteSv = new Uint8Array(msg.stateVector);
+            const diff = Y.encodeStateAsUpdate(this.doc, remoteSv);
+            if (hasUpdateContent(diff)) {
+              this.broadcastMessage({ type: "sync", update: diff });
+            }
+          } catch {
+            // Ignore malformed state vectors
+          }
         }
-        if (this.awareness.getLocalState() !== null) {
+        if (this.canBroadcastAwareness() && this.hasLocalAwarenessClock()) {
           const awUpdate = encodeAwarenessUpdate(this.awareness, [this.doc.clientID]);
           this.broadcastMessage({ type: "awareness", update: awUpdate });
         }
-      } else if (msg.type === "awareness" && msg.update) {
+      } else if (msg.type === "awareness" && msg.update && this.awarenessEnabled) {
         const bytes = new Uint8Array(msg.update);
         if (bytes.byteLength > 0) {
-          applyAwarenessUpdate(this.awareness, bytes, this);
+          try {
+            applyAwarenessUpdate(this.awareness, bytes, this);
+          } catch {
+            // Ignore malformed cross-tab awareness payloads
+          }
         }
+      } else if (
+        msg.type === "awareness-remove" &&
+        typeof msg.clientId === "number" &&
+        this.awarenessEnabled
+      ) {
+        removeAwarenessStates(this.awareness, [msg.clientId], this);
+        this.awareness.meta.delete(msg.clientId);
+        this.convexAwarenessUpdatedAt.delete(msg.clientId);
+        this.convexAwarenessClocks.delete(msg.clientId);
       }
     });
     this.bc = channel;
@@ -1124,10 +1149,18 @@ export class ConvexProvider extends ObservableV2<ConvexProviderEvents> {
   };
 
   private readonly handlePageHide = (): void => {
+    if (!this.shouldConnect || this.destroyed) return;
+    if (
+      this.canBroadcastAwareness() &&
+      (this.hasPushedAwareness || this.hasLocalAwarenessClock())
+    ) {
+      this.broadcastMessage({ type: "awareness-remove", clientId: this.doc.clientID });
+    }
     if (this.pendingUpdates.length > 0 && !this.readOnly) {
       void this.flush();
     }
-    if (this.syncAwarenessEnabled && this.api.removeAwareness) {
+    if (this.hasPushedAwareness && this.canWriteAwareness() && this.api.removeAwareness) {
+      this.hasPushedAwareness = false;
       void this.client
         .mutation(this.api.removeAwareness, {
           docId: this.docId,
@@ -1137,11 +1170,23 @@ export class ConvexProvider extends ObservableV2<ConvexProviderEvents> {
     }
   };
 
+  private readonly handlePageShow = (event: Event): void => {
+    if (
+      "persisted" in event &&
+      Boolean((event as { persisted?: unknown }).persisted) &&
+      this.shouldConnect &&
+      !this.destroyed
+    ) {
+      void this.resync();
+    }
+  };
+
   private attachBrowserListeners(): void {
     if (typeof globalThis.addEventListener !== "function") return;
     globalThis.addEventListener("online", this.handleOnline);
     globalThis.addEventListener("offline", this.handleOffline);
     globalThis.addEventListener("pagehide", this.handlePageHide);
+    globalThis.addEventListener("pageshow", this.handlePageShow);
   }
 
   private detachBrowserListeners(): void {
@@ -1149,6 +1194,7 @@ export class ConvexProvider extends ObservableV2<ConvexProviderEvents> {
     globalThis.removeEventListener("online", this.handleOnline);
     globalThis.removeEventListener("offline", this.handleOffline);
     globalThis.removeEventListener("pagehide", this.handlePageHide);
+    globalThis.removeEventListener("pageshow", this.handlePageShow);
   }
 
   private scheduleRetry(fn: () => void): void {
@@ -1182,6 +1228,7 @@ export class ConvexProvider extends ObservableV2<ConvexProviderEvents> {
       clearInterval(this.awarenessHeartbeatTimer);
       this.awarenessHeartbeatTimer = undefined;
     }
+    this.awarenessDirty = false;
   }
 }
 

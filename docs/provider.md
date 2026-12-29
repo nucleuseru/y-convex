@@ -1,187 +1,75 @@
 # Provider Reference (`y-convex/provider`)
 
-`ConvexProvider` is a standard, framework-agnostic Yjs provider extending `ObservableV2<ConvexProviderEvents>` from `lib0/observable`. It works in React, Vue, Svelte, Solid, vanilla TypeScript/JavaScript, Node.js, and any Yjs editor binding (Tiptap, ProseMirror, CodeMirror, Monaco, BlockNote, Quill).
+`ConvexProvider` is a framework-agnostic Yjs provider modeled after `y-websocket`. It extends `ObservableV2` from `lib0/observable` and works with `ConvexClient` (`convex/browser`), `ConvexReactClient` (`convex/react`), and standard Yjs editor bindings.
+
+## Constructor
 
 ```ts
-import {
-  ConvexProvider,
-  Awareness,
-  type ConnectionStatus,
-  type ConvexProviderClient,
-  type ConvexProviderEvents,
-  type ConvexProviderOptions,
-  type YConvexSyncApi,
-  type YConvexInitResult,
-  type YConvexPushResult,
-  type YConvexPullResult,
-  type YConvexAwarenessRow,
-} from "y-convex/provider";
+import { ConvexProvider } from "y-convex/provider";
+
+const provider = new ConvexProvider(client, api.yconvex, docId, doc, options);
 ```
 
----
+- `client`: `ConvexReactClient` or `ConvexClient` (any object matching `ConvexProviderClient`).
+- `api`: Object containing `init`, `push`, `pull`, and optionally `pushAwareness`, `pullAwareness`, `removeAwareness`.
+- `docId`: String identifier for the document/room.
+- `doc`: `Y.Doc` instance.
+- `options`: Optional `ConvexProviderOptions`.
 
-## 1. Constructor
+## `ConvexProviderOptions`
+
+| Option                     | Type                   | Default            | Description                                                                                                                                                                         |
+| -------------------------- | ---------------------- | ------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `connect`                  | `boolean`              | `true`             | Automatically connect on construction.                                                                                                                                              |
+| `awareness`                | `boolean \| Awareness` | `true`             | `true` creates & syncs an `Awareness` instance (if awareness endpoints exist); `false` creates a local-only `Awareness` without syncing; passing an `Awareness` instance reuses it. |
+| `readOnly`                 | `boolean`              | `false`            | Disable outbound document `push` calls while continuing to receive remote updates.                                                                                                  |
+| `awarenessWriteInReadOnly` | `boolean`              | `false`            | Allow pushing local awareness state even when `readOnly: true`.                                                                                                                     |
+| `batchIntervalMs`          | `number`               | `50`               | Outbound local update batching window in ms (`0` sends immediately).                                                                                                                |
+| `awarenessThrottleMs`      | `number`               | `150`              | Throttle interval (ms) for outbound awareness updates (min `20`).                                                                                                                   |
+| `awarenessHeartbeatMs`     | `number`               | `15_000`           | Heartbeat interval (ms) to keep awareness TTL alive (min `2_000`).                                                                                                                  |
+| `cursorAdvanceBatchSize`   | `number`               | `20`               | Number of applied updates before advancing the `pull` query's `afterSeq` cursor.                                                                                                    |
+| `disableBc`                | `boolean`              | `false`            | Disable same-origin cross-tab `BroadcastChannel` sync.                                                                                                                              |
+| `bcChannelPrefix`          | `string`               | `"y-convex"`       | Prefix for the `BroadcastChannel` name (`${prefix}:${docId}`).                                                                                                                      |
+| `maxRetryDelayMs`          | `number`               | `10_000`           | Maximum exponential backoff delay (ms) for retrying failed `init`/`push` calls.                                                                                                     |
+| `fetch`                    | `typeof fetch`         | `globalThis.fetch` | Custom `fetch` implementation for downloading offloaded snapshots (`updateUrl`).                                                                                                    |
+
+## Properties
+
+| Property     | Type                                            | Description                                                                                               |
+| ------------ | ----------------------------------------------- | --------------------------------------------------------------------------------------------------------- |
+| `doc`        | `Y.Doc`                                         | The synchronized `Y.Doc`.                                                                                 |
+| `docId`      | `string`                                        | The document/room identifier.                                                                             |
+| `awareness`  | `Awareness`                                     | The `y-protocols/awareness` instance.                                                                     |
+| `synced`     | `boolean`                                       | `true` once the initial `init` handshake completes and live subscriptions are active.                     |
+| `status`     | `"connecting" \| "connected" \| "disconnected"` | Current connection status.                                                                                |
+| `whenSynced` | `Promise<void>`                                 | Resolves when `synced` becomes `true`; resets to a fresh pending promise on `disconnect()` or `resync()`. |
+
+## Methods
+
+| Method         | Description                                                                                                                                 |
+| -------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
+| `connect()`    | Connects `BroadcastChannel`, browser `online`/`offline`/`pagehide` listeners, runs `init`, and subscribes to `pull` and awareness.          |
+| `disconnect()` | Tears down subscriptions, timers, `BroadcastChannel`, and listeners; removes local awareness on Convex and clears remote awareness locally. |
+| `resync()`     | Re-runs `init` and re-subscribes to `pull` from the latest sequence cursor.                                                                 |
+| `flush()`      | Immediately flushes any queued local updates to Convex (resolves once in-flight pushes complete).                                           |
+| `destroy()`    | Detaches `Y.Doc` and `Awareness` listeners, calls `disconnect()`, destroys owned `Awareness`, and cleans up `ObservableV2`.                 |
+
+## Events (`ObservableV2`)
 
 ```ts
-const provider = new ConvexProvider(client, api, docId, doc, options);
+provider.on("sync", (isSynced: boolean) => { ... });
+provider.on("status", ({ status }: { status: ConnectionStatus }) => { ... });
+provider.on("connection-error", (error: Error) => { ... });
 ```
 
-| Parameter | Type                    | Description                                                                                                                                                                                                |
-| --------- | ----------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `client`  | `ConvexProviderClient`  | Either a `ConvexReactClient` (implements `watchQuery`, `mutation`, `action`) or a `ConvexClient` from `convex/browser` (implements `onUpdate`, `mutation`, `action`).                                      |
-| `api`     | `YConvexSyncApi`        | Reference object from `api.yconvex` (generated by `exposeApi`). Requires `init`, `push`, `pull`; optionally accepts `generateUploadUrl`, `pushLarge`, `pushAwareness`, `pullAwareness`, `removeAwareness`. |
-| `docId`   | `string`                | Unique document identifier.                                                                                                                                                                                |
-| `doc`     | `Y.Doc`                 | The Yjs document to synchronize.                                                                                                                                                                           |
-| `options` | `ConvexProviderOptions` | Optional configuration object (all fields optional).                                                                                                                                                       |
-
----
-
-## 2. `ConvexProviderOptions`
-
-| Option                     | Type                                             | Default                         | Clamping / Behavior                                                                                                                                                                                                                                                                            |
-| -------------------------- | ------------------------------------------------ | ------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `connect`                  | `boolean`                                        | `true`                          | Automatically call `connect()` in constructor. Set `false` to register listeners before connecting.                                                                                                                                                                                            |
-| `awareness`                | `boolean \| Awareness`                           | `true`                          | `true`: create and sync an `Awareness` instance (if `pushAwareness` & `pullAwareness` exist on `api`). `false`: create a local-only `Awareness` instance with no Convex traffic. `Awareness`: reuse an externally created instance (will **not** be destroyed when `provider.destroy()` runs). |
-| `readOnly`                 | `boolean`                                        | `false`                         | Suppresses all outbound document pushes (`unsyncedChanges` always returns `0`). Remote updates still sync down.                                                                                                                                                                                |
-| `awarenessWriteInReadOnly` | `boolean`                                        | `false`                         | Allows publishing local awareness (e.g., viewer presence/cursors) even while `readOnly: true`.                                                                                                                                                                                                 |
-| `batchIntervalMs`          | `number`                                         | `50`                            | Debounce/batch window (ms) for merging rapid local edits into one `push`. Clamped `>= 0`; set `0` for immediate flushing.                                                                                                                                                                      |
-| `awarenessThrottleMs`      | `number`                                         | `150`                           | Throttle interval (ms) for outbound awareness mutations. Clamped `>= 20`.                                                                                                                                                                                                                      |
-| `awarenessHeartbeatMs`     | `number`                                         | `15_000`                        | Interval (ms) to refresh local awareness TTL while connected. Clamped `>= 2_000`. Should stay well below server `awarenessTtlMs` (default `30_000`).                                                                                                                                           |
-| `cursorAdvanceBatchSize`   | `number`                                         | `20`                            | Number of applied updates before advancing `afterSeq` and re-subscribing to `pull`. Clamped `>= 1`.                                                                                                                                                                                            |
-| `disableBc`                | `boolean`                                        | `false`                         | Disable same-origin `BroadcastChannel` tab sync.                                                                                                                                                                                                                                               |
-| `bcChannelPrefix`          | `string`                                         | `"y-convex"`                    | Prefix for the `BroadcastChannel` name (`${bcChannelPrefix}:${docId}`).                                                                                                                                                                                                                        |
-| `subdocs`                  | `boolean`                                        | `true`                          | Automatically attach child `ConvexProvider` instances for loaded Yjs subdocuments.                                                                                                                                                                                                             |
-| `subdocId`                 | `(parentDocId: string, subdoc: Y.Doc) => string` | ``(p, s) => `${p}:${s.guid}` `` | Maps a nested subdoc to its Convex `docId`. Inherited recursively by nested child providers.                                                                                                                                                                                                   |
-| `maxRetryDelayMs`          | `number`                                         | `10_000`                        | Maximum exponential backoff delay (ms) when `init` or `push` fails. Clamped `>= 1_000`. Formula: `Math.min(500 * 2 ** attempt, maxRetryDelayMs)`.                                                                                                                                              |
-| `v2EncodeThresholdBytes`   | `number`                                         | `16_384` (16 KiB)               | Merged V1 batch size at or above which `ConvexProvider` converts outbound updates to V2 before pushing. Clamped `>= 0`.                                                                                                                                                                        |
-| `maxInlinePushBytes`       | `number`                                         | `524_288` (512 KiB)             | V2 byte size above which `ConvexProvider` uploads to Convex Storage via `generateUploadUrl` + `pushLarge` (when both endpoints are present on `api`). Clamped `>= 1_024`.                                                                                                                      |
-| `fetch`                    | `typeof globalThis.fetch`                        | `globalThis.fetch`              | Custom `fetch` used for downloading offloaded `init` snapshots (`updateUrl`) and uploading large updates to `generateUploadUrl`.                                                                                                                                                               |
-
----
-
-## 3. Properties & Getters
-
-| Property             | Type                                            | Description                                                                                                                                                                                                                                                   |
-| -------------------- | ----------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `doc`                | `Y.Doc`                                         | The synchronized Yjs document (`readonly`).                                                                                                                                                                                                                   |
-| `document`           | `Y.Doc`                                         | Compatibility alias for `doc` (used by Tiptap/Hocuspocus integrations).                                                                                                                                                                                       |
-| `docId`              | `string`                                        | Document identifier (`readonly`).                                                                                                                                                                                                                             |
-| `awareness`          | `Awareness`                                     | The `y-protocols/awareness` instance (`readonly`). Always defined even when `awareness: false` (in which case it stays local-only).                                                                                                                           |
-| `subdocs`            | `Map<string, ConvexProvider>`                   | Active child providers keyed by `subdoc.guid`.                                                                                                                                                                                                                |
-| `status`             | `"connecting" \| "connected" \| "disconnected"` | Current connection lifecycle state.                                                                                                                                                                                                                           |
-| `synced`             | `boolean`                                       | `true` once the latest `init` handshake completed and `pull` subscription is active.                                                                                                                                                                          |
-| `isSynced`           | `boolean`                                       | Compatibility alias for `synced`.                                                                                                                                                                                                                             |
-| `whenSynced`         | `Promise<void>`                                 | Resolves when `synced` becomes `true`. Resets to a fresh pending promise on `disconnect()` or `resync()`. **Intentionally remains pending on `destroy()`** so unawaited promises do not trigger unhandled rejections during React StrictMode unmount/remount. |
-| `unsyncedChanges`    | `number`                                        | Count of queued + in-flight local updates not yet acknowledged by Convex (`0` when `readOnly: true`).                                                                                                                                                         |
-| `hasUnsyncedChanges` | `boolean`                                       | `true` whenever `unsyncedChanges > 0`.                                                                                                                                                                                                                        |
-
----
-
-## 4. Methods
-
-### `connect(): void`
-
-Starts synchronization if not already connected or destroyed:
-
-1. Opens `BroadcastChannel` (unless `disableBc`) and sends `{ type: "sync-request", stateVector }`.
-2. Attaches browser `online`, `offline`, and `pagehide` listeners.
-3. Attaches any already-loaded subdocuments and connects existing child providers.
-4. Runs `init` handshake → applies remote diff → computes local diff vs `serverStateVector` → subscribes to `pull` and `pullAwareness` → emits `status: "connected"`, `sync: true`, `synced: { state: true }` → flushes pending local edits.
-
-### `disconnect(): void`
-
-Cleanly pauses synchronization without destroying the provider:
-
-1. Cancels timers (`flush`, `retry`, `awarenessThrottle`, `awarenessHeartbeat`) and invalidates any in-flight `init` attempt.
-2. Unsubscribes `pull` and `pullAwareness`, closes `BroadcastChannel`, detaches browser listeners.
-3. Calls `api.removeAwareness` (best-effort) and removes tracked remote clients from local `awareness`.
-4. Disconnects all child subdoc providers.
-5. Resets `synced` to `false` (creating a fresh `whenSynced` promise) and `status` to `"disconnected"`.
-
-Pending local updates remain buffered in memory so calling `connect()` later will reconcile and push them.
-
-### `resync(): Promise<void>`
-
-Forces a fresh `init` handshake and re-subscribes `pull`:
-
-- Tears down the current `pull` subscription.
-- Resets `synced` to `false` and creates a fresh `whenSynced` promise.
-- Executes a full `performSync()` (which downloads the latest state diff and re-establishes subscriptions).
-- Called automatically when `pull` returns `needsResync: true` or when the browser fires `"online"`.
-
-### `flush(): Promise<void>`
-
-Immediately pushes all queued local updates to Convex:
-
-- Cancels any pending `batchIntervalMs` timer.
-- Merges queued updates with `Y.mergeUpdates(batch)` and sends via `sendUpdate` (V1 inline, V2 inline, or `pushLarge`).
-- Serializes concurrent `flush()` calls via `flushingPromise` and loops if new edits arrive while an upload is in flight.
-- On error: restores the merged batch to the front of `pendingUpdates` so edits are never lost, emits `"connection-error"`, updates `unsyncedChanges`, and schedules exponential-backoff retry.
-
-### `waitForSync(signal?: AbortSignal): Promise<void>`
-
-Imperative alternative to `whenSynced` when you want cancellation or destruction to reject:
-
-- Resolves immediately if already `synced`.
-- Rejects immediately if already `destroyed` or `signal.aborted`.
-- Otherwise resolves on the next `sync(true)` event, or rejects if `signal` aborts or `provider.destroy()` is called first.
+Listen for presence changes directly on `provider.awareness`:
 
 ```ts
-const controller = new AbortController();
-setTimeout(() => controller.abort(new Error("Sync timed out")), 10_000);
-
-await provider.waitForSync(controller.signal);
-```
-
-### `destroy(): void`
-
-Permanently tears down the provider:
-
-1. Unregisters `doc` (`update`, `subdocs`) and `awareness` (`update`) listeners.
-2. Calls `disconnect()`.
-3. Destroys all child subdoc providers and clears `this.subdocs`.
-4. If the provider created `awareness` internally (`ownsAwareness`), removes local client state and calls `awareness.destroy()`. (External `Awareness` instances passed via `options.awareness` are preserved.)
-5. Rejects all pending `waitForSync()` callers (while leaving `whenSynced` unsettled).
-6. Calls `super.destroy()` to release `ObservableV2` listeners.
-
----
-
-## 5. Events (`ObservableV2`)
-
-Subscribe with `provider.on(event, handler)` and unsubscribe with `provider.off(event, handler)` (or `provider.once(...)`):
-
-| Event                | Payload                                                       | When It Fires                                                                                                         |
-| -------------------- | ------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
-| `"sync"`             | `(isSynced: boolean)`                                         | Standard `y-websocket` event whenever `synced` transitions (`true` or `false`).                                       |
-| `"synced"`           | `({ state: boolean })`                                        | Hocuspocus-compatible alias emitted right after `"sync"`.                                                             |
-| `"status"`           | `({ status: ConnectionStatus })`                              | Connection state changes (`"connecting"`, `"connected"`, `"disconnected"`).                                           |
-| `"unsyncedChanges"`  | `({ count: number; hasUnsyncedChanges: boolean })`            | Emitted whenever `unsyncedChanges` changes (new local edit queued, flush acknowledged, or flush failed and requeued). |
-| `"connection-error"` | `(error: Error)`                                              | Any error from `init`, `pull`, `push`/`pushLarge`, `pullAwareness`, or `pushAwareness`/`removeAwareness`.             |
-| `"awareness"`        | `(states: Map<number, Record<string, unknown>>)`              | Emitted on every `awareness` `"update"` event with the current full states map.                                       |
-| `"subdoc-provider"`  | `({ guid: string; subdoc: Y.Doc; provider: ConvexProvider })` | Emitted whenever a child `ConvexProvider` is attached to a loaded Yjs subdocument.                                    |
-
-### Example: Tracking Save State & Unload Warning
-
-```ts
-provider.on("unsyncedChanges", ({ hasUnsyncedChanges, count }) => {
-  saveBadge.textContent = hasUnsyncedChanges ? `Saving (${count})…` : "Saved";
-});
-
-window.addEventListener("beforeunload", (event) => {
-  if (provider.hasUnsyncedChanges) {
-    event.preventDefault();
-  }
+provider.awareness.on("change", () => {
+  console.log(provider.awareness.getStates());
 });
 ```
 
----
+## Transaction Origin
 
-## 6. Browser Lifecycle Handling
-
-When running in a browser (`globalThis.addEventListener` available), `ConvexProvider` automatically listens to:
-
-- **`online`**: Triggers `resync()` to reconcile offline edits and catch up on remote changes.
-- **`offline`**: Transitions `synced` → `false` and `status` → `"disconnected"`. Local edits continue queuing safely in `pendingUpdates`.
-- **`pagehide`**: Fires a best-effort `flush()` (if `!readOnly` and `pendingUpdates.length > 0`) and `api.removeAwareness` so peers see the user leave promptly instead of waiting for the 30s TTL.
-
-In Node.js or edge runtimes without `globalThis.addEventListener`, these listeners are safely skipped.
+Remote updates from Convex or `BroadcastChannel` are applied with `provider` as the transaction origin (`Y.applyUpdate(doc, bytes, this)`). This prevents echo loops and works cleanly with `Y.UndoManager` (which defaults to tracking local `null` origin) and `y-indexeddb`.

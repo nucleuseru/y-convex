@@ -3,23 +3,15 @@ import { v } from "convex/values";
 
 export const encodingValidator = v.union(v.literal("v1"), v.literal("v2"));
 
-export const storeDocumentOptionsValidator = v.object({
-  handle: v.string(),
-  debounceMs: v.optional(v.number()),
-  maxWaitMs: v.optional(v.number()),
-});
-
 export default defineSchema({
   documents: defineTable({
     docId: v.string(),
     seq: v.number(),
     snapshotGeneration: v.number(),
+    snapshotUpToSeq: v.optional(v.number()),
     pendingUpdateCount: v.number(),
     compactingSince: v.optional(v.number()),
-    gcDisabled: v.boolean(),
     updatedAt: v.number(),
-    storeJobId: v.optional(v.id("_scheduled_functions")),
-    storeFirstPendingAt: v.optional(v.number()),
   }).index("by_doc_id", ["docId"]),
 
   updates: defineTable({
@@ -45,17 +37,4 @@ export default defineSchema({
   })
     .index("by_doc_id", ["docId"])
     .index("by_doc_id_and_client_id", ["docId", "clientId"]),
-
-  versions: defineTable({
-    docId: v.string(),
-    name: v.optional(v.string()),
-    description: v.optional(v.string()),
-    createdBy: v.optional(v.string()),
-    createdAt: v.number(),
-    yjsSnapshot: v.bytes(),
-    stateFileId: v.id("_storage"),
-    seq: v.number(),
-  })
-    .index("by_doc_id", ["docId"])
-    .index("by_doc_id_and_created_at", ["docId", "createdAt"]),
 });

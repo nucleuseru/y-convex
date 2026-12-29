@@ -2,21 +2,12 @@ import { ConvexProvider as ConvexReactProvider, ConvexReactClient } from "convex
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterAll, describe, expect, it } from "vitest";
+import { Awareness, applyAwarenessUpdate, encodeAwarenessUpdate } from "y-protocols/awareness";
 import * as Y from "yjs";
 
 import { api } from "../component/_generated/api.js";
 import type { YConvexSyncApi } from "../provider/index.js";
-import {
-  YConvexProvider,
-  useY,
-  useYArray,
-  useYConvex,
-  useYDoc,
-  useYMap,
-  useYText,
-  useYUndoManager,
-  useYXmlFragment,
-} from "./index.js";
+import { useYConvexAwareness, useYConvexProvider } from "./index.js";
 
 const mockConvexClient = new ConvexReactClient("https://example.convex.cloud");
 
@@ -33,125 +24,100 @@ const syncApi: YConvexSyncApi = {
   removeAwareness: api.awareness.removeAwareness,
 };
 
-function AutoDocConsumer() {
-  const autoDoc = useYDoc();
-  return createElement("span", null, autoDoc instanceof Y.Doc ? "auto-doc-ok" : "bad");
-}
-
-function MissingCtx() {
-  useYConvex();
-  return null;
-}
-
-function MissingKeyCtx() {
-  useYText("content");
-  return null;
-}
-
-describe("y-convex/react context and shared-type hooks", () => {
-  it("renders <YConvexProvider> with useYConvex, useYDoc, and dual-mode shared-type hooks", () => {
+describe("y-convex/react hooks (SSR & state derivation)", () => {
+  it("renders useYConvexProvider safely during SSR without creating WebSockets", () => {
     const doc = new Y.Doc();
-    doc.getText("content").insert(0, "Hello React");
-    doc.getMap<string>("meta").set("author", "Alice");
-    doc.getArray<string>("items").push(["one", "two"]);
-    const el = new Y.XmlElement("p");
-    el.insert(0, [new Y.XmlText("rich")]);
-    doc.getXmlFragment("xml").insert(0, [el]);
-
     let captured: Record<string, unknown> | undefined;
 
     function Consumer() {
-      const ctx = useYConvex();
-      const ctxDoc = useYDoc();
-      const { text } = useYText("content");
-      const { data: meta } = useYMap<string>("meta");
-      const { items } = useYArray<string>("items");
-      const { json: xml } = useYXmlFragment("xml");
-      const directLen = useY(doc.getText("content"), (t) => t.length);
-      const { canUndo, canRedo } = useYUndoManager("content");
-
+      const result = useYConvexProvider(syncApi, "ssr-doc", doc, { enabled: true });
       captured = {
-        sameDoc: ctxDoc === doc,
-        docId: ctx.docId,
-        unsyncedChanges: ctx.unsyncedChanges,
-        hasUnsyncedChanges: ctx.hasUnsyncedChanges,
-        text,
-        author: meta.author,
-        items,
-        xml,
-        directLen,
-        canUndo,
-        canRedo,
+        hasProvider: result.provider !== null,
+        hasAwareness: result.awareness !== null,
+        isSynced: result.isSynced,
+        status: result.status,
+        error: result.error,
+        hasReconnect: typeof result.reconnect === "function",
+        hasFlush: typeof result.flush === "function",
       };
-
-      return createElement("div", null, text);
+      return createElement("div", null, result.status);
     }
 
     const html = renderToStaticMarkup(
-      createElement(
-        ConvexReactProvider,
-        { client: mockConvexClient },
-        createElement(
-          YConvexProvider,
-          { api: syncApi, docId: "react-doc", doc, enabled: false },
-          createElement(Consumer),
-        ),
-      ),
+      createElement(ConvexReactProvider, { client: mockConvexClient }, createElement(Consumer)),
     );
 
-    expect(html).toBe("<div>Hello React</div>");
+    expect(html).toBe("<div>disconnected</div>");
     expect(captured).toEqual({
-      sameDoc: true,
-      docId: "react-doc",
-      unsyncedChanges: 0,
-      hasUnsyncedChanges: false,
-      text: "Hello React",
-      author: "Alice",
-      items: ["one", "two"],
-      xml: "<p>rich</p>",
-      directLen: 11,
-      canUndo: false,
-      canRedo: false,
+      hasProvider: false,
+      hasAwareness: false,
+      isSynced: false,
+      status: "disconnected",
+      error: null,
+      hasReconnect: true,
+      hasFlush: true,
     });
+
+    doc.destroy();
   });
 
-  it("supports direct Yjs type instances without <YConvexProvider> and auto-creates Y.Doc when doc prop is omitted", () => {
-    const standaloneDoc = new Y.Doc();
-    standaloneDoc.getText("t").insert(0, "standalone");
-    standaloneDoc.getMap<number>("m").set("count", 42);
-    standaloneDoc.getArray<number>("a").push([1, 2, 3]);
+  it("derives localState, peers, and states accurately in useYConvexAwareness and handles null awareness", () => {
+    const docA = new Y.Doc();
+    const docB = new Y.Doc();
+    const awarenessA = new Awareness(docA);
+    const awarenessB = new Awareness(docB);
 
-    function StandaloneConsumer() {
-      const { text } = useYText(standaloneDoc.getText("t"));
-      const { data } = useYMap(standaloneDoc.getMap<number>("m"));
-      const { items } = useYArray(standaloneDoc.getArray<number>("a"));
-      return createElement("span", null, `${text}:${data.count}:${items.join(",")}`);
+    awarenessA.setLocalState({ name: "Alice", role: "editor" });
+    awarenessB.setLocalState({ name: "Bob", role: "viewer" });
+    applyAwarenessUpdate(awarenessA, encodeAwarenessUpdate(awarenessB, [docB.clientID]), "remote");
+
+    interface UserState extends Record<string, unknown> {
+      name: string;
+      role: string;
     }
 
-    expect(renderToStaticMarkup(createElement(StandaloneConsumer))).toBe(
-      "<span>standalone:42:1,2,3</span>",
-    );
+    let populated:
+      | { localName: string | undefined; peerNames: string[]; totalStates: number }
+      | undefined;
+    let empty: { localState: UserState | null; peerCount: number; totalStates: number } | undefined;
 
-    const autoHtml = renderToStaticMarkup(
-      createElement(
-        ConvexReactProvider,
-        { client: mockConvexClient },
-        createElement(
-          YConvexProvider,
-          { api: syncApi, docId: "auto-doc", enabled: false },
-          createElement(AutoDocConsumer),
-        ),
-      ),
-    );
-    expect(autoHtml).toBe("<span>auto-doc-ok</span>");
-  });
+    function Populated() {
+      const { localState, peers, states } = useYConvexAwareness<UserState>(awarenessA);
+      populated = {
+        localName: localState?.name,
+        peerNames: peers.map((p) => p.state.name),
+        totalStates: states.size,
+      };
+      return createElement("span", null, `${localState?.name}:${peers.length}`);
+    }
 
-  it("throws descriptive errors when string-key hooks or useYConvex are used outside <YConvexProvider>", () => {
-    expect(() => renderToStaticMarkup(createElement(MissingCtx))).toThrow(
-      /must be used within a <YConvexProvider>/,
-    );
-    expect(() => renderToStaticMarkup(createElement(MissingKeyCtx))).toThrow(
-      /requires a <YConvexProvider> ancestor/,
-    );
+    function Empty() {
+      const { localState, peers, states } = useYConvexAwareness<UserState>(null);
+      empty = {
+        localState,
+        peerCount: peers.length,
+        totalStates: states.size,
+      };
+      return createElement("span", null, String(peers.length));
+    }
+
+    expect(renderToStaticMarkup(createElement(Populated))).toBe("<span>Alice:1</span>");
+    expect(populated).toEqual({
+      localName: "Alice",
+      peerNames: ["Bob"],
+      totalStates: 2,
+    });
+
+    expect(renderToStaticMarkup(createElement(Empty))).toBe("<span>0</span>");
+    expect(empty).toEqual({
+      localState: null,
+      peerCount: 0,
+      totalStates: 0,
+    });
+
+    awarenessA.destroy();
+    awarenessB.destroy();
+    docA.destroy();
+    docB.destroy();
   });
 });

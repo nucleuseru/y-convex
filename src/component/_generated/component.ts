@@ -52,13 +52,6 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
       >;
     };
     lib: {
-      cloneDoc: FunctionReference<
-        "action",
-        "internal",
-        { gcDisabled?: boolean; sourceDocId: string; targetDocId: string },
-        { seq: number; snapshotGeneration: number },
-        Name
-      >;
       deleteDoc: FunctionReference<
         "mutation",
         "internal",
@@ -67,15 +60,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
           deletedAwareness: number;
           deletedSnapshots: number;
           deletedUpdates: number;
-          deletedVersions: number;
         },
-        Name
-      >;
-      generateUploadUrl: FunctionReference<
-        "mutation",
-        "internal",
-        {},
-        string,
         Name
       >;
       getDocMeta: FunctionReference<
@@ -84,7 +69,6 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         { docId: string },
         null | {
           docId: string;
-          gcDisabled: boolean;
           pendingUpdateCount: number;
           seq: number;
           snapshotGeneration: number;
@@ -98,7 +82,6 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         { docId: string; format?: "v1" | "v2" },
         {
           encoding: "v1" | "v2";
-          gcDisabled: boolean;
           seq: number;
           snapshotGeneration: number;
           state: ArrayBuffer;
@@ -116,7 +99,6 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
           stateVector: ArrayBuffer;
         },
         {
-          gcDisabled: boolean;
           latestSeq: number;
           serverStateVector: ArrayBuffer;
           snapshotGeneration: number;
@@ -144,173 +126,10 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         {
           compactionThreshold?: number;
           docId: string;
-          encoding?: "v1" | "v2";
-          maxUpdateBytes?: number;
-          onStoreDocument?: {
-            debounceMs?: number;
-            handle: string;
-            maxWaitMs?: number;
-          };
-          update: ArrayBuffer;
-        },
-        { inserted: boolean; seq: number; snapshotGeneration: number },
-        Name
-      >;
-      pushLarge: FunctionReference<
-        "action",
-        "internal",
-        {
-          docId: string;
-          encoding?: "v1" | "v2";
-          maxLargeUpdateBytes?: number;
-          onStoreDocument?: {
-            debounceMs?: number;
-            handle: string;
-            maxWaitMs?: number;
-          };
-          storageId: string;
-        },
-        { inserted: boolean; seq: number; snapshotGeneration: number },
-        Name
-      >;
-      pushLargeFromChunks: FunctionReference<
-        "action",
-        "internal",
-        {
-          chunkFileIds: Array<string>;
-          docId: string;
-          encoding?: "v1" | "v2";
-          maxLargeUpdateBytes?: number;
-          onStoreDocument?: {
-            debounceMs?: number;
-            handle: string;
-            maxWaitMs?: number;
-          };
-        },
-        { inserted: boolean; seq: number; snapshotGeneration: number },
-        Name
-      >;
-      seedIfEmpty: FunctionReference<
-        "mutation",
-        "internal",
-        {
-          docId: string;
-          encoding?: "v1" | "v2";
           maxUpdateBytes?: number;
           update: ArrayBuffer;
         },
-        { seeded: boolean; seq: number; snapshotGeneration: number },
-        Name
-      >;
-      seedLargeIfEmptyFromChunks: FunctionReference<
-        "action",
-        "internal",
-        {
-          chunkFileIds: Array<string>;
-          docId: string;
-          encoding?: "v1" | "v2";
-          maxLargeUpdateBytes?: number;
-        },
-        { seeded: boolean; seq: number; snapshotGeneration: number },
-        Name
-      >;
-      setDocConfig: FunctionReference<
-        "mutation",
-        "internal",
-        { docId: string; gcDisabled: boolean },
-        {
-          docId: string;
-          gcDisabled: boolean;
-          pendingUpdateCount: number;
-          seq: number;
-          snapshotGeneration: number;
-          updatedAt: number;
-        },
-        Name
-      >;
-      stageUploadChunk: FunctionReference<
-        "action",
-        "internal",
-        { chunk: ArrayBuffer },
-        string,
-        Name
-      >;
-    };
-    versions: {
-      deleteVersion: FunctionReference<
-        "mutation",
-        "internal",
-        { docId?: string; versionId: string },
-        boolean,
-        Name
-      >;
-      getVersionState: FunctionReference<
-        "action",
-        "internal",
-        { docId?: string; format?: "v1" | "v2"; versionId: string },
-        null | {
-          createdAt: number;
-          createdBy?: string;
-          description?: string;
-          docId: string;
-          encoding: "v1" | "v2";
-          name?: string;
-          seq: number;
-          state: ArrayBuffer;
-          versionId: string;
-          yjsSnapshot: ArrayBuffer;
-        },
-        Name
-      >;
-      listVersions: FunctionReference<
-        "query",
-        "internal",
-        { docId: string; limit?: number },
-        Array<{
-          createdAt: number;
-          createdBy?: string;
-          description?: string;
-          docId: string;
-          name?: string;
-          seq: number;
-          versionId: string;
-        }>,
-        Name
-      >;
-      restoreVersion: FunctionReference<
-        "action",
-        "internal",
-        {
-          compensatingUpdate?: ArrayBuffer;
-          docId?: string;
-          onStoreDocument?: {
-            debounceMs?: number;
-            handle: string;
-            maxWaitMs?: number;
-          };
-          versionId: string;
-        },
-        { docId: string; seq: number; snapshotGeneration: number },
-        Name
-      >;
-      saveVersion: FunctionReference<
-        "action",
-        "internal",
-        {
-          createdBy?: string;
-          description?: string;
-          docId: string;
-          name?: string;
-        },
-        {
-          createdAt: number;
-          createdBy?: string;
-          description?: string;
-          docId: string;
-          name?: string;
-          seq: number;
-          versionId: string;
-        },
+        { inserted: boolean; seq: number; snapshotGeneration: number },
         Name
       >;
     };

@@ -2,8 +2,8 @@ import { v } from "convex/values";
 
 import { internal } from "./_generated/api";
 import { internalMutation, mutation, query } from "./_generated/server";
-import { DEFAULT_AWARENESS_TTL_MS } from "./utils";
 
+const DEFAULT_AWARENESS_TTL_MS = 30 * 1000;
 const MAX_AWARENESS_BYTES = 64 * 1024;
 const MIN_AWARENESS_TTL_MS = 5_000;
 const MAX_AWARENESS_TTL_MS = 5 * 60_000;
@@ -23,10 +23,11 @@ export const pushAwareness = mutation({
       );
     }
 
-    const ttlMs = Math.max(
-      MIN_AWARENESS_TTL_MS,
-      Math.min(args.ttlMs ?? DEFAULT_AWARENESS_TTL_MS, MAX_AWARENESS_TTL_MS),
-    );
+    const rawTtl =
+      args.ttlMs !== undefined && Number.isFinite(args.ttlMs)
+        ? args.ttlMs
+        : DEFAULT_AWARENESS_TTL_MS;
+    const ttlMs = Math.max(MIN_AWARENESS_TTL_MS, Math.min(rawTtl, MAX_AWARENESS_TTL_MS));
     const now = Date.now();
     const expiresAt = now + ttlMs;
 
@@ -37,17 +38,15 @@ export const pushAwareness = mutation({
       )
       .unique();
 
-    if (existing?.cleanupJobId) {
-      await ctx.scheduler.cancel(existing.cleanupJobId).catch(() => undefined);
-    }
-
-    const cleanupJobId = await ctx.scheduler.runAfter(ttlMs, internal.awareness.cleanupClient, {
-      docId: args.docId,
-      clientId: args.clientId,
-      expectedExpiresAt: expiresAt,
-    });
-
     if (existing) {
+      // Reuse the existing cleanup timer instead of cancelling/rescheduling on every cursor move.
+      // When cleanupClient wakes up, it checks expiresAt and reschedules itself if still alive.
+      const cleanupJobId =
+        existing.cleanupJobId ??
+        (await ctx.scheduler.runAfter(ttlMs, internal.awareness.cleanupClient, {
+          rowId: existing._id,
+        }));
+
       await ctx.db.patch(existing._id, {
         update: args.update,
         updatedAt: now,
@@ -55,14 +54,17 @@ export const pushAwareness = mutation({
         cleanupJobId,
       });
     } else {
-      await ctx.db.insert("awareness", {
+      const rowId = await ctx.db.insert("awareness", {
         docId: args.docId,
         clientId: args.clientId,
         update: args.update,
         updatedAt: now,
         expiresAt,
-        cleanupJobId,
       });
+      const cleanupJobId = await ctx.scheduler.runAfter(ttlMs, internal.awareness.cleanupClient, {
+        rowId,
+      });
+      await ctx.db.patch(rowId, { cleanupJobId });
     }
 
     return null;
@@ -121,23 +123,28 @@ export const removeAwareness = mutation({
 
 export const cleanupClient = internalMutation({
   args: {
-    docId: v.string(),
-    clientId: v.number(),
-    expectedExpiresAt: v.number(),
+    rowId: v.id("awareness"),
   },
   returns: v.null(),
   handler: async (ctx, args) => {
-    const existing = await ctx.db
-      .query("awareness")
-      .withIndex("by_doc_id_and_client_id", (q) =>
-        q.eq("docId", args.docId).eq("clientId", args.clientId),
-      )
-      .unique();
+    const existing = await ctx.db.get(args.rowId);
+    if (!existing) return null;
 
-    if (existing && existing.expiresAt <= args.expectedExpiresAt) {
-      await ctx.db.delete(existing._id);
+    const now = Date.now();
+    if (existing.expiresAt > now) {
+      const remainingMs = existing.expiresAt - now;
+      const nextJobId = await ctx.scheduler.runAfter(
+        remainingMs,
+        internal.awareness.cleanupClient,
+        {
+          rowId: existing._id,
+        },
+      );
+      await ctx.db.patch(existing._id, { cleanupJobId: nextJobId });
+      return null;
     }
 
+    await ctx.db.delete(existing._id);
     return null;
   },
 });
